@@ -27,6 +27,8 @@ OOM = re.compile(r"out of memory|failed to allocate|ErrorOutOfDeviceMemory|cudaM
 
 # What went wrong, read from the backend log, so Talos can pick a fix (see Engine._repair).
 DIAG = [
+    # one GPU buffer bigger than the driver allows (AMD's Windows Vulkan driver: 2 GiB), e.g. the MoE cache
+    ("buffer_limit", re.compile(r"exceeds device buffer size limit|failed to allocate buffer for MoE cache", re.I)),
     ("vision", re.compile(r"failed to load (?:the )?(?:multimodal|mmproj|vision)|clip_init: failed|"
                           r"failed to init(?:ialize)? (?:mtmd|multimodal|the vision)|"
                           r"mmproj.{0,60}(?:failed|error|not supported)|unknown projector type", re.I)),
@@ -41,6 +43,8 @@ DIAG = [
                        r"ErrorInitializationFailed|hipError\w*|no kernel image is available|"
                        r"CUDA driver version is insufficient|ggml_cuda_init: failed|CUDA error|"
                        r"failed to initialize (?:CUDA|Vulkan|HIP)", re.I)),
+    # llama.cpp tried to copy the host-side weights into RAM instead of memory-mapping them
+    ("host_ram", re.compile(r"(?:failed|unable) to allocate CPU buffer", re.I)),
     ("oom", OOM),
 ]
 # Windows exit codes: DLL missing / bad image / entry point missing -> the engine install is broken
@@ -222,6 +226,28 @@ def vision_projector(model: dict[str, Any], overrides: dict[str, Any] | None = N
     return mm if Path(mm).exists() else None
 
 
+def commit_warning(plan: planner.Plan, hw: hardware.Hardware, mmproj_bytes: int = 0) -> str:
+    """A plain-words warning when Windows' commit limit (RAM + page file) is too small for this load, or "".
+
+    On an AMD iGPU (Ryzen AI Max and the like) the GPU memory llama.cpp reserves is charged against the
+    commit limit even though it sits in the GPU's own share of memory. Windows grows a system-managed page
+    file by itself, but a load can fail at the moment it has to."""
+    if sys.platform != "win32" or not plan.ngl or not any(g.integrated for g in hw.gpus):
+        return ""
+    limit, avail = hardware.commit()
+    if not limit:
+        return ""
+    gpu = plan.tiers.get("vram", 0) + plan.kv_bytes + plan.compute_bytes + mmproj_bytes
+    if avail >= gpu + 4 * GB:
+        return ""
+    page = max(0, limit - hw.ram_total)
+    want = int(-(-(page + gpu + 8 * GB - avail) // (16 * GB)) * 16)  # GB, rounded up to 16
+    return (f"Windows' memory limit (RAM + page file) has {avail / GB:.0f} GB free, and on this chip the "
+            f"{gpu / GB:.0f} GB Talos puts on the GPU counts against it. Windows may grow the page file in time; "
+            f"for a dependable load, set it to at least {want} GB: Settings > System > About > Advanced system "
+            f"settings > Performance > Advanced > Virtual memory.")
+
+
 def plan_options(overrides: dict[str, Any] | None = None, model_path: str | None = None) -> planner.PlanOptions:
     cfg = config.load()
     o = overrides or {}
@@ -235,6 +261,7 @@ def plan_options(overrides: dict[str, Any] | None = None, model_path: str | None
         use_gpu=bool(o.get("use_gpu", True)),
         users=max(1, int(o.get("users") or cfg["users"] or 1)),
         moe_cache=str(o.get("moe_cache") or cfg.get("moe_cache") or "auto"),
+        load_mode=str(o.get("load_mode") or ""),
     )
     b = backend.active()
     if b:
@@ -244,6 +271,9 @@ def plan_options(overrides: dict[str, Any] | None = None, model_path: str | None
             opts.moe_cache_ok = "--moe-cache-mib" in caps and backend.sees_gpu(b["exe"])
         except Exception:
             pass
+    # Vulkan drivers cap a single GPU buffer (AMD on Windows: 2 GiB), which limits the MoE cache
+    opts.gpu_max_buffer = int(o.get("gpu_max_buffer") or
+                              (hardware.vulkan_buffer_limit() if "vulkan" in opts.backend.lower() else 0) or 0)
     if model_path:
         cal = load_calibration().get(model_path) or {}
         opts.kv_bytes_per_token = float(cal.get("kv_bytes_per_token_f16") or 0)
@@ -262,6 +292,8 @@ class Engine:
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
         self.logs: collections.deque[str] = collections.deque(maxlen=4000)
+        self._upload_at = 0.0           # when llama.cpp finished reserving memory and began copying weights
+        self.commit_warn = ""           # page file too small for this load (Windows, AMD iGPU)
         self.events: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
         self.error: str | None = None
         self.phase = ""
@@ -606,6 +638,12 @@ class Engine:
             if t["ssd"]:
                 where += f" · SSD {t['ssd'] / GB:.1f} GB"
             self._step("plan", "done", f"{plan.verdict} · {where} · ~{plan.estimate['tok_s']} tok/s")
+            if attempt == 0:
+                cw = commit_warning(plan, backend.probe_hardware(), Path(mm).stat().st_size if mm else 0)
+                if cw:
+                    plan.warnings.append(cw)
+                    self.commit_warn = cw
+                    self.event("warn", cw)
             self.event("plan", f"{plan.verdict} · {plan.strategy} · VRAM {t['vram'] / GB:.1f}G · RAM {t['ram'] / GB:.1f}G · "
                                f"SSD {t['ssd'] / GB:.1f}G · sparse {t['sparse'] / GB:.1f}G · "
                                f"~{plan.estimate['tok_s']} tok/s")
@@ -621,7 +659,7 @@ class Engine:
             if fix is None:
                 break
             text, exe, scale_mul = fix
-            if kind == "oom":
+            if kind in ("oom", "host_ram"):
                 ooms += 1
             scale *= scale_mul
             self._fix(text)
@@ -632,11 +670,16 @@ class Engine:
         why = {
             "oom": "it does not fit in memory even after Talos shrank the GPU share, context and KV cache. "
                    "Pick a smaller quant, or close other apps using the GPU.",
+            "host_ram": "it does not fit in RAM even memory-mapped. Pick a smaller quant, or close other apps.",
+            "buffer_limit": "the GPU driver refused the memory layout even after Talos shrank the MoE cache and "
+                            "turned it off. Try the CUDA or ROCm engine in the GPU panel (F5) if your card has one.",
             "arch": "this llama.cpp build does not know the model's architecture, and no newer build fixed it.",
             "corrupt": "the model file is damaged. Delete it in Models and download it again.",
             "gpu": "no GPU engine could start on this PC. Update the graphics driver, then try again.",
             "dll": "the engine's files are broken. Reinstall Talos, or install a backend from the GPU panel (F5).",
         }.get(kind, "the engine stopped while loading.")
+        if kind in ("oom", "host_ram", "buffer_limit") and self.commit_warn:
+            why += " " + self.commit_warn
         tried_txt = (" Talos tried: " + "; ".join(self.fixes) + ".") if self.fixes else ""
         tail = "\n".join(list(self.logs)[-12:])
         self._fail(gen, f"Couldn't load {model['name']}: {why}{tried_txt}\n{tail}")
@@ -646,6 +689,29 @@ class Engine:
         """Pick a fix for a failed start: (what Talos did, backend exe to use, GPU budget multiplier)."""
         if kind != "oom" and not config.get("self_repair"):
             return None
+        if kind == "buffer_limit":
+            if "buffer_limit" not in tried:
+                tried.add("buffer_limit")
+                b = next((c for c in backend.candidates() if c["exe"] == exe), None) or {}
+                cur = int(overrides.get("gpu_max_buffer") or (hardware.vulkan_buffer_limit()
+                          if "vulkan" in str(b.get("variant", "")).lower() else 0) or 0)
+                lim = cur // 2 if cur else 2 * GB  # the plan already kept to the limit: leave more room
+                overrides["gpu_max_buffer"] = lim
+                return ("the GPU driver won't make one buffer that big, so Talos shrank the MoE cache to fit "
+                        f"{lim / GB:g} GB buffers and keeps whole expert layers on the GPU instead"), exe, 1.0
+            if "moe_cache" not in tried:
+                tried.add("moe_cache")
+                overrides["moe_cache"] = "off"
+                return ("the MoE cache still didn't fit the GPU driver's buffer limit, so Talos switched to a "
+                        "fixed expert split"), exe, 1.0
+            return None
+        if kind == "host_ram" and "load_mode" not in tried:
+            tried.add("load_mode")
+            overrides["load_mode"] = "mmap"
+            return ("llama.cpp tried to copy the whole model into RAM, which is too small for it, so Talos made it "
+                    "read the weights from the SSD as they're needed (memory-mapped)"), exe, 1.0
+        if kind == "host_ram":
+            kind = "oom"
         if kind == "oom":
             if ooms >= 3:
                 return None
@@ -750,8 +816,9 @@ class Engine:
         oom = [False]
         # bytes the GPU part needs from disk: the plan's VRAM minus the (empty at start) MoE cache
         need = max(1, (plan.tiers["vram"] - plan.moe_cache_mib * 1024 ** 2) if plan else 1)
-        base = [0]
+        base = [0, 0, 0]   # process bytes and disk bytes at the baseline, and 1 once the copy began
         t_start = time.time()
+        self._upload_at = 0.0
 
         def reader() -> None:
             for line in proc.stdout:  # type: ignore[union-attr]
@@ -773,15 +840,24 @@ class Engine:
             cur = next((st for st in self.steps if st["id"] == "weights"), None)
             if cur and cur["state"] == "active":
                 got = _proc_bytes(proc)
-                if not base[0]:
-                    base[0] = got or 1
-                read = max(0, got - base[0])
-                # a cold SSD read sets the pace; files already in the page cache load faster than this floor
-                by_time = (time.time() - cur.get("t0", t_start)) / max(2.0, need / (hw_ssd() * 0.7e9))
-                frac = min(0.97, max(read / need, by_time * 0.9))
-                self._step("weights", progress=frac, detail=f"{min(read, need) / GB:.1f} / {need / GB:.1f} GB")
+                disk = hardware.disk_read_bytes()
+                if not base[0] or (self._upload_at and not base[2]):
+                    # llama.cpp first reserves the GPU memory (about a minute for 90 GB on an iGPU, while Windows
+                    # prefetches the mapped files); the copy to the GPU starts once it prints the buffer sizes
+                    base[0], base[1], base[2] = got or 1, disk, 1 if self._upload_at else 0
+                # memory-mapped weights come in by page faults: only the disks' own counter sees those reads
+                read = max(0, got - base[0], disk - base[1] if disk and base[1] else 0)
+                if self._upload_at:
+                    # a cold SSD read sets the pace; files already in the page cache load faster than this floor
+                    by_time = (time.time() - self._upload_at) / max(2.0, need / (hw_ssd() * 0.7e9))
+                    frac = 0.12 + 0.85 * min(1.0, max(read / need, by_time * (0.3 if disk else 0.9)))
+                    detail = f"{min(read, need) / GB:.1f} / {need / GB:.1f} GB"
+                else:
+                    frac = min(0.12, (time.time() - cur.get("t0", t_start)) / 60 * 0.12)
+                    detail = f"reserving {need / GB:.1f} GB on the GPU"
+                self._step("weights", progress=min(0.97, frac), detail=detail)
             elif cur and cur["state"] == "pending":
-                base[0] = _proc_bytes(proc)
+                base[0], base[1] = _proc_bytes(proc), hardware.disk_read_bytes()
             try:
                 with urllib.request.urlopen(url, timeout=2) as r:
                     if r.status == 200:
@@ -792,6 +868,8 @@ class Engine:
         return False, False
 
     def _parse_line(self, line: str) -> None:
+        if "model buffer size" in line and not getattr(self, "_upload_at", 0.0):
+            self._upload_at = time.time()   # GPU memory reserved: the weights are copied in from here
         if "loading model tensors" in line:
             self._step("weights", "active")
         elif "llama_context: constructing" in line:

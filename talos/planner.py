@@ -98,6 +98,8 @@ class PlanOptions:
     backend: str = ""                    # llama.cpp build variant: cuda-13.5, vulkan, rocm, sycl, cpu...
     moe_cache: str = "auto"              # auto | on | off: llama.cpp's VRAM cache of hot experts
     moe_cache_ok: bool = False           # the backend has --moe-cache-mib and can see a GPU
+    gpu_max_buffer: int = 0              # largest single GPU buffer the driver allows (Vulkan); 0 = no limit
+    load_mode: str = ""                  # force llama.cpp's --load-mode (a self-repair sets "mmap")
 
 
 @dataclass
@@ -132,6 +134,7 @@ class Plan:
     moe_cache_share: float = 0.0
     backend: str = ""
     alternatives: dict[str, Any] = field(default_factory=dict)
+    load_mode: str = ""                  # forced --load-mode, "" = Talos decides in build_args
 
     def to_dict(self, with_ranges: bool = False) -> dict[str, Any]:
         d = asdict(self)
@@ -277,6 +280,30 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
     for key in expert_tensors:
         expert_place.setdefault(key, "cpu")
 
+    def cache_cap(place: dict[tuple[int, str], str]) -> int:
+        """Largest MoE cache llama.cpp can allocate when no GPU buffer may exceed opts.gpu_max_buffer.
+
+        llama-moe-cache.cpp caches the layers whose experts are all in host memory, groups them by tensor
+        layout, splits the cache between groups by their size, and gives each group one buffer per expert
+        tensor: that buffer is the cache size times the tensor's share of all cached experts."""
+        if not opts.gpu_max_buffer:
+            return expert_total
+        groups: dict[tuple, dict[str, int]] = {}
+        host = 0
+        for layer in experts:
+            if any(place[(layer, s)] != "cpu" for s in experts[layer]):
+                continue
+            ts = sorted((t for s in experts[layer] for t in expert_tensors[(layer, s)]), key=lambda t: t.name)
+            g = groups.setdefault(tuple((t.name.split(".", 2)[-1], t.ttype, tuple(t.shape)) for t in ts), {})
+            for t in ts:
+                key = t.name.split(".", 2)[-1]
+                g[key] = g.get(key, 0) + t.nbytes
+                host += t.nbytes
+        worst = max((v for g in groups.values() for v in g.values()), default=0)
+        if not worst:
+            return 0
+        return int(opts.gpu_max_buffer * 0.9 * host / worst)  # 10% for the padding and spare slots
+
     family = backend_family(opts.backend)
     dense_gpu = gpu_used - sum(experts[k[0]][k[1]] for k, v in expert_place.items() if v == "vram")
     uma = any(g.integrated or g.shares_ram for g in gpus)
@@ -365,11 +392,13 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
         split_s, cache_s = SYNC[family]
         share = hit = 0.0
         if cache:
-            f = cache / max(1, expert_total)
+            host_exp = max(1, expert_total - exp_v)
+            f = cache / host_exp
             hit = cache_hit_rate(f)
             if not uma and f < 0.25:  # small cache on a PCIe card: the CPU computes most misses (llama.cpp #30966)
                 share = round(min(0.9, max(0.0, 0.95 - 2.5 * f)), 2)
                 hit *= 1 - 0.25 * share   # misses run on the CPU do not enter the cache
+            hit = (exp_v + hit * host_exp) / max(1, expert_total)  # experts kept on the GPU always hit
             active = expert_total * frac
             miss = active * (1 - hit)
             link = (min(hw.ram_gbs, gbw) * 0.5e9) if uma else ((20e9 if family == "cuda" else 12e9))
@@ -377,8 +406,10 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
             t_gpu = (core_gpu + active - miss * share) / (gbw * 0.7e9)
             t_ram = miss * (1 - share) / link + miss * share / (hw.ram_gbs * 0.6e9) + n_moe * cache_s
             t_ssd_lo, t_ssd_hi = from_disk * 0.6 / (hw.ssd_gbs * 0.8e9), from_disk * 1.4 / (hw.ssd_gbs * 0.8e9)
-            note = (f"decode estimate: the MoE cache holds {f:.0%} of the experts (~{hit:.0%} expected hit rate); "
-                    "misses come from RAM" + (", and from the SSD for cold experts" if exp_s else ""))
+            note = ((f"decode estimate: {exp_v / max(1, expert_total):.0%} of the experts stay on the GPU and the MoE "
+                     f"cache holds {f:.0%} of the rest" if exp_v else f"decode estimate: the MoE cache holds {f:.0%} of "
+                     f"the experts") + f" (~{hit:.0%} expected hit rate); misses come from RAM"
+                    + (", and from the SSD for cold experts" if exp_s else ""))
         else:
             n_split = sum(1 for layer in experts if any(place[(layer, s)] == "cpu" for s in experts[layer])) if ngl else 0
             t_gpu = (core_gpu + exp_v * frac) / (gbw * 0.7e9) if gpus else 0.0
@@ -403,7 +434,11 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
 
         if hw.disk_kind == "HDD" and streaming:
             warn.append("model streams from a hard disk; expect well under 1 token/s. Move models to an NVMe SSD.")
-        if cache:
+        if cache and exp_v:
+            warn.append(f"{exp_v / GB:.1f} GB of experts stay on the GPU and a {cache / GB:.1f} GB MoE cache keeps the "
+                        f"most-used of the rest; those stay in host memory"
+                        f"{' and the cold ones stream from ' + hw.disk_kind if streaming else ''}")
+        elif cache:
             warn.append(f"{cache / GB:.1f} GB MoE cache on the GPU keeps the most-used experts; all experts stay in "
                         f"host memory{' and the cold ones stream from ' + hw.disk_kind if streaming else ''}")
         elif streaming:
@@ -439,7 +474,7 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
             warnings=warn, warm_ranges=warm, users=users, model_bytes=mi.total_bytes,
             experts=mi.n_expert, experts_used=mi.n_expert_used,
             verdict=verdict, strategy="cache" if cache else "static",
-            moe_cache_mib=int(cache // MB), moe_cache_share=share, backend=opts.backend,
+            moe_cache_mib=int(cache // MB), moe_cache_share=share, backend=opts.backend, load_mode=opts.load_mode,
         )
 
     n_moe = len(experts)
@@ -450,9 +485,29 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
     if is_moe and full_dense and opts.moe_cache_ok and opts.moe_cache != "off" \
             and any(v == "cpu" for v in expert_place.values()):
         room = budget - (core_total + output)
-        cache = int(min(expert_total, max(0, room * 0.96 - 128 * MB)))
-        if cache >= max(64 * MB, min(256 * MB, expert_total // 20)):
-            cached = finish({k: "cpu" for k in expert_tensors}, cache, "hybrid")
+        usable = max(0, room * 0.96 - 128 * MB)
+        cache = int(min(expert_total, usable))
+        place = {k: "cpu" for k in expert_tensors}
+        capped = ""
+        if opts.gpu_max_buffer and cache > cache_cap(place):
+            # The driver caps each GPU buffer (AMD's Windows Vulkan driver: 2 GiB) and the cache keeps one buffer
+            # per expert tensor, so it can't fill the GPU: whole layers' experts go to VRAM first, like the static
+            # plan, and the cache covers the layers left in host memory with what the driver can allocate.
+            left = usable - cache_cap(place)
+            for layer in sorted(experts):
+                for sub in sorted(experts[layer], key=lambda s: experts[layer][s]):
+                    size = experts[layer][sub]
+                    if size <= left:
+                        place[(layer, sub)] = "vram"
+                        left -= size
+            on_gpu = sum(experts[k[0]][k[1]] for k, v in place.items() if v == "vram")
+            cache = int(min(cache_cap(place), usable - on_gpu))
+            capped = (f"the GPU driver allows at most {opts.gpu_max_buffer / GB:.0f} GB in one buffer, so the MoE "
+                      f"cache is {cache / GB:.1f} GB and {on_gpu / GB:.1f} GB of experts stay on the GPU instead")
+        if cache >= max(64 * MB, min(256 * MB, expert_total // 20)) or (capped and cache > 0):
+            cached = finish(place, cache, "hybrid")
+            if capped:
+                cached.warnings.append(capped)
             if opts.moe_cache == "on" or cached.estimate["tok_s"] >= static.estimate["tok_s"]:
                 cached.alternatives = {"static": static.estimate["tok_s"]}
                 return cached
@@ -497,16 +552,27 @@ def build_args(p: Plan, model_path: str, caps: set[str], port: int, help_text: s
                ple: str | None = None, mmproj: str | None = None) -> list[str]:
     a = ["-m", model_path, "--host", "127.0.0.1", "--port", str(port), "-c", str(p.ctx * max(1, p.users)),
          "-ngl", str(p.ngl), "-t", str(p.threads)]
-    for ot in p.overrides:
-        a += ["-ot", ot]
+    if len(p.overrides) > 1 and "=<buffer type>," in help_text and not any("," in o for o in p.overrides):
+        a += ["-ot", ",".join(p.overrides)]  # newer builds keep only the last of repeated -ot flags
+    else:
+        for ot in p.overrides:
+            a += ["-ot", ot]
     if p.kv_type not in ("f16", "auto"):
         a += ["-ctk", p.kv_type, "-ctv", p.kv_type]
         if not re.search(r"flash-attn\s+\[?on\|off\|auto", help_text) and _caps_has(caps, "-fa", "--flash-attn"):
             a += ["-fa"]
     if p.no_repack and _caps_has(caps, "--no-repack", "-nr"):
         a += ["--no-repack"]
-    if p.mlock and "--mlock" in caps:
+    # Newer llama.cpp picks --load-mode itself and, with experts kept on the CPU, copies them all into RAM
+    # ("none") instead of memory-mapping them: a model bigger than RAM then can't load. Talos memory-maps
+    # whenever the host experts are large, are streamed from the SSD, or the MoE cache reads them in place.
+    has_lm = _caps_has(caps, "--load-mode", "-lm")
+    mode = p.load_mode or ("mlock" if p.mlock else "mmap" if p.mmap and (
+        p.no_repack or p.strategy == "cache" or p.tiers.get("ssd")) else "")
+    if mode == "mlock" and "--mlock" in caps:
         a += ["--mlock"]
+    elif mode and has_lm:
+        a += ["--load-mode", mode]
     if p.moe_cache_mib and "--moe-cache-mib" in caps:
         a += ["--moe-cache-mib", str(p.moe_cache_mib)]
         if p.moe_cache_share > 0 and "--moe-cache-cpu-share" in caps:

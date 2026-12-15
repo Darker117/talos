@@ -379,6 +379,54 @@ class MoeCacheTests(unittest.TestCase):
         ssd = planner.plan(fake_moe(n_layer=16, expert_gb=4), machine(vram_gb=8, ram_gb=16), planner.PlanOptions())
         self.assertEqual(ssd.verdict, "I/O dependent")
 
+    def test_driver_buffer_limit_caps_the_cache(self):
+        # AMD's Windows Vulkan driver allows 2 GiB per buffer; here 1 GB against ~32 GB of experts. llama.cpp gives
+        # the cache one buffer per expert tensor (three equal ones here), so the cache can be ~3 GB at most and the
+        # rest of the GPU should hold whole layers' experts instead of being left empty.
+        hw = machine(vram_gb=24, ram_gb=64)
+        free = planner.plan(big_moe(), hw, planner.PlanOptions(ctx=4096, backend="vulkan", moe_cache_ok=True,
+                                                                moe_cache="on"))
+        p = planner.plan(big_moe(), hw, planner.PlanOptions(ctx=4096, backend="vulkan", moe_cache_ok=True,
+                                                             moe_cache="on", gpu_max_buffer=1 * GB))
+        self.assertGreater(free.moe_cache_mib * MB / 3, 1 * GB, "without a limit the buffers would be too big")
+        self.assertEqual(p.strategy, "cache")
+        self.assertLessEqual(p.moe_cache_mib * MB / 3, 1 * GB)
+        self.assertGreater(p.moe_cache_mib, 512)
+        self.assertTrue(any("at most 1 GB in one buffer" in w for w in p.warnings), p.warnings)
+        rx = re.compile("|".join(o.rsplit("=", 1)[0] for o in p.overrides))
+        self.assertFalse(rx.search("blk.0.ffn_up_exps.weight"), "the first layers' experts live on the GPU")
+        self.assertTrue(rx.search("blk.15.ffn_up_exps.weight"), "the last layers' experts stay in host memory")
+        self.assertGreater(p.tiers["vram"], free.tiers["vram"] * 0.8, "the GPU is still used")
+        self.assertLessEqual(p.tiers["vram"], 24 * GB)
+
+    def test_no_limit_no_change(self):
+        hw = machine(vram_gb=24, ram_gb=64)
+        a = planner.plan(big_moe(), hw, planner.PlanOptions(ctx=4096, backend="cuda-13.5", moe_cache_ok=True))
+        b = planner.plan(big_moe(), hw, planner.PlanOptions(ctx=4096, backend="cuda-13.5", moe_cache_ok=True,
+                                                             gpu_max_buffer=1 << 40))
+        self.assertEqual((a.strategy, a.moe_cache_mib, a.overrides), (b.strategy, b.moe_cache_mib, b.overrides))
+
+    def test_load_mode_and_one_override_list(self):
+        new_help = "-ot,   --override-tensor <tensor name pattern>=<buffer type>,...\n-lm,   --load-mode MODE"
+        new_caps = {"-ot", "--load-mode", "-lm", "--no-repack"}
+        # bigger than RAM: llama.cpp's own choice would copy the CPU experts into RAM, so Talos memory-maps
+        big = planner.plan(fake_moe(n_layer=16, expert_gb=4), machine(vram_gb=8, ram_gb=16), planner.PlanOptions())
+        big.overrides = [r"blk\.(?:3)\.(?:ffn_up_exps)\.=CPU", r"blk\.(?:4|5)\.ffn_[a-z_]+_exps\.=CPU"]
+        args = planner.build_args(big, "m.gguf", new_caps, 9000, new_help)
+        self.assertEqual(args.count("-ot"), 1, "newer builds keep only the last of repeated -ot flags")
+        self.assertEqual(args[args.index("-ot") + 1], ",".join(big.overrides))
+        self.assertEqual(args[args.index("--load-mode") + 1], "mmap")
+        old = planner.build_args(big, "m.gguf", {"-ot"}, 9000, "")
+        self.assertEqual(old.count("-ot"), 2)
+        self.assertNotIn("--load-mode", old)
+        # everything on the GPU: leave the choice to llama.cpp, unless a repair forced it
+        small = planner.plan(fake_moe(n_layer=4, expert_gb=0.5), machine(vram_gb=24), planner.PlanOptions(ctx=4096))
+        self.assertNotIn("--load-mode", planner.build_args(small, "m.gguf", new_caps, 9000, new_help))
+        forced = planner.plan(fake_moe(n_layer=4, expert_gb=0.5), machine(vram_gb=24),
+                              planner.PlanOptions(ctx=4096, load_mode="mmap"))
+        args = planner.build_args(forced, "m.gguf", new_caps, 9000, new_help)
+        self.assertEqual(args[args.index("--load-mode") + 1], "mmap")
+
 
 # --------------------------------------------------------------------------- self-repair
 
@@ -400,6 +448,49 @@ class DiagnoseTests(unittest.TestCase):
         self.assertEqual(self.kind(["ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000 MiB on device 0: "
                                     "cudaMalloc failed: out of memory"]), "oom")
         self.assertEqual(self.kind(["nothing useful"], oom=True), "oom")
+        # the two failures behind a DeepSeek V4.1 load on an AMD Strix Halo, from the llama.cpp log
+        self.assertEqual(self.kind([
+            "ggml_vulkan: Device memory allocation of size 11831040000 failed.",
+            "ggml_vulkan: Requested buffer size exceeds device buffer size limit: ErrorOutOfDeviceMemory",
+            "E ggml_backend_buft_alloc_buffer_n_default: failed to allocate Vulkan0 buffer of size 11831040000",
+            "E llama_init_from_model: failed to initialize the context: failed to allocate buffer for MoE cache",
+            "E srv    load_model: failed to create_context with model 'x.gguf'"], oom=True), "buffer_limit")
+        self.assertEqual(self.kind([
+            "load_tensors: loading model tensors, this can take a while... (load_mode = none)",
+            "E ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 110595290400",
+            "E ggml_backend_buft_alloc_buffer_n_default: failed to allocate CPU buffer of size 110595290400",
+            "E llama_model_load: error loading model: unable to allocate CPU buffer"], oom=True), "host_ram")
+        self.assertEqual(self.kind([
+            "ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory",
+            "E ggml_backend_buft_alloc_buffer_n_default: failed to allocate Vulkan0 buffer of size 1029331096",
+            "E llama_model_load: error loading model: unable to allocate Vulkan0 buffer"], oom=True), "oom")
+
+    def test_hardware_counters_never_raise(self):
+        from talos import hardware
+        a = hardware.disk_read_bytes()
+        self.assertIsInstance(a, int)
+        self.assertGreaterEqual(hardware.disk_read_bytes(), a)
+        self.assertIsInstance(hardware.vulkan_buffer_limit(), int)
+
+    def test_page_file_warning(self):
+        from unittest import mock
+        from talos import hardware
+        hw = machine(vram_gb=96, ram_gb=32)
+        hw.gpus[0].integrated = True        # an AMD Ryzen AI Max iGPU: its GPU memory counts against commit
+        p = planner.plan(big_moe(), hw, planner.PlanOptions(ctx=4096, backend="vulkan"))
+        need = p.tiers["vram"] + p.kv_bytes + p.compute_bytes
+        with mock.patch.object(self.rt.sys, "platform", "win32"):
+            with mock.patch.object(hardware, "commit", return_value=(88 * GB, need - 20 * GB)):
+                w = self.rt.commit_warning(p, hw)
+            self.assertIn("page file", w)
+            want = int(w.split("at least ")[1].split(" GB")[0])
+            self.assertGreaterEqual(want * GB, 56 * GB + 20 * GB + 8 * GB, "the page file has to cover the gap")
+            self.assertEqual(want % 16, 0)
+            with mock.patch.object(hardware, "commit", return_value=(200 * GB, need + 10 * GB)):
+                self.assertEqual(self.rt.commit_warning(p, hw), "", "enough room: no warning")
+            hw.gpus[0].integrated = False   # a discrete card's memory isn't charged to Windows' commit
+            with mock.patch.object(hardware, "commit", return_value=(88 * GB, 10 * GB)):
+                self.assertEqual(self.rt.commit_warning(p, hw), "")
 
     def test_exit_codes(self):
         self.assertEqual(self.kind([], -1073741515), "dll")            # 0xC0000135: a DLL is missing

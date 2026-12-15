@@ -123,6 +123,29 @@ def _mem_windows() -> tuple[int, int]:
     return int(st.ullTotalPhys), int(st.ullAvailPhys)
 
 
+def commit() -> tuple[int, int]:
+    """Windows' commit limit (RAM + page file) and how much of it is left, in bytes; (0, 0) elsewhere.
+
+    On AMD Ryzen AI chips the GPU memory llama.cpp reserves through the driver is charged here too, though it
+    sits in the GPU's own share of memory: with a small page file a big model can't load."""
+    if sys.platform != "win32":
+        return 0, 0
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + \
+                       [(n, ctypes.c_ulonglong) for n in ("phys", "aphys", "commit", "acommit", "virt", "avirt", "x")]
+
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return 0, 0
+        return int(st.commit), int(st.acommit)
+    except Exception:
+        return 0, 0
+
+
 def memory() -> tuple[int, int]:
     try:
         if sys.platform == "win32":
@@ -328,6 +351,115 @@ def _merge_backend(gpus: list[GPU], devs: list[dict]) -> list[GPU]:
             integ = _is_integrated(d["desc"], vendor, total)
             out.append(GPU(d["desc"], vendor, total, free, total, integ, d["name"], _gpu_bw(d["desc"], integ)))
     return out
+
+
+def disk_read_bytes() -> int:
+    """Bytes read so far by all physical disks together (0 if the system won't say).
+
+    A model loaded memory-mapped is read in by page faults, which neither the process's I/O count nor its
+    working set (trimmed as fast as it grows when the model is bigger than RAM) can see; the disks can."""
+    try:
+        if sys.platform == "win32":
+            import ctypes as C
+            from ctypes import wintypes as W
+            k = C.WinDLL("kernel32", use_last_error=True)
+            k.CreateFileW.restype = W.HANDLE
+            k.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p, W.DWORD, W.DWORD, W.HANDLE]
+            k.DeviceIoControl.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD, C.c_void_p, W.DWORD,
+                                          C.POINTER(W.DWORD), C.c_void_p]
+            total = 0
+            for i in range(16):
+                h = k.CreateFileW(f"\\\\.\\PhysicalDrive{i}", 0, 3, None, 3, 0, None)  # no access rights needed
+                if not h or h == W.HANDLE(-1).value:
+                    continue
+                try:
+                    buf, got = (C.c_ubyte * 88)(), W.DWORD()
+                    if k.DeviceIoControl(h, 0x70020, None, 0, buf, 88, C.byref(got), None):  # IOCTL_DISK_PERFORMANCE
+                        total += int.from_bytes(bytes(buf[0:8]), "little")
+                finally:
+                    k.CloseHandle(h)
+            return total
+        total = 0
+        with open("/proc/diskstats") as f:
+            for line in f:
+                p = line.split()
+                if len(p) > 5 and re.fullmatch(r"(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+|mmcblk\d+)", p[2]):
+                    total += int(p[5]) * 512
+        return total
+    except Exception:
+        return 0
+
+
+_vk_limit: int | None = None
+
+
+def vulkan_buffer_limit() -> int:
+    """The largest single GPU buffer the Vulkan driver allows, in bytes (smallest over the GPUs); 0 if unknown.
+
+    llama.cpp's Vulkan backend refuses any one buffer above it (ggml-vulkan: "Requested buffer size exceeds
+    device buffer size limit"). AMD's Windows driver reports only 2 GiB, which caps the MoE cache: it keeps
+    one buffer per expert tensor. Read straight from vulkan-1 (Windows) or libvulkan (Linux), once."""
+    global _vk_limit
+    if _vk_limit is not None:
+        return _vk_limit
+    out: list[int] = []
+
+    def query() -> None:
+        import ctypes as C
+        lib = C.WinDLL("vulkan-1") if sys.platform == "win32" else C.CDLL("libvulkan.so.1")
+
+        class App(C.Structure):
+            _fields_ = [("sType", C.c_int), ("pNext", C.c_void_p), ("name", C.c_char_p), ("ver", C.c_uint32),
+                        ("engine", C.c_char_p), ("ever", C.c_uint32), ("api", C.c_uint32)]
+
+        class Inst(C.Structure):
+            _fields_ = [("sType", C.c_int), ("pNext", C.c_void_p), ("flags", C.c_uint32), ("app", C.POINTER(App)),
+                        ("nl", C.c_uint32), ("l", C.c_void_p), ("ne", C.c_uint32), ("e", C.c_void_p)]
+
+        class M4(C.Structure):  # VkPhysicalDeviceMaintenance4Properties
+            _fields_ = [("sType", C.c_int), ("pNext", C.c_void_p), ("max_buffer", C.c_uint64)]
+
+        class M3(C.Structure):  # VkPhysicalDeviceMaintenance3Properties
+            _fields_ = [("sType", C.c_int), ("pNext", C.c_void_p), ("sets", C.c_uint32), ("max_alloc", C.c_uint64)]
+
+        class Props2(C.Structure):  # VkPhysicalDeviceProperties2, the properties left as raw bytes
+            _fields_ = [("sType", C.c_int), ("pNext", C.c_void_p), ("props", C.c_ubyte * 1024)]
+
+        app = App(0, None, b"talos", 1, b"talos", 1, (1 << 22) | (3 << 12))
+        info = Inst(1, None, 0, C.pointer(app), 0, None, 0, None)
+        inst = C.c_void_p()
+        if lib.vkCreateInstance(C.byref(info), None, C.byref(inst)) != 0:
+            return
+        try:
+            n = C.c_uint32(0)
+            lib.vkEnumeratePhysicalDevices(inst, C.byref(n), None)
+            devs = (C.c_void_p * n.value)()
+            lib.vkEnumeratePhysicalDevices(inst, C.byref(n), devs)
+            for d in devs:
+                m4 = M4(1000413001, None, 0)
+                m3 = M3(1000168000, C.cast(C.pointer(m4), C.c_void_p), 0, 0)
+                pr = Props2(1000059001, C.cast(C.pointer(m3), C.c_void_p))
+                lib.vkGetPhysicalDeviceProperties2(C.c_void_p(d), C.byref(pr))
+                dev_type = int.from_bytes(bytes(pr.props[16:20]), "little")
+                if dev_type not in (1, 2):  # integrated or discrete GPU, not a software renderer
+                    continue
+                limits = [x for x in (m4.max_buffer, m3.max_alloc) if x]
+                if limits:
+                    out.append(min(limits))
+        finally:
+            lib.vkDestroyInstance(inst, None)
+
+    def run() -> None:
+        try:
+            query()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(8)  # a broken driver must not hold up a load
+    _vk_limit = min(out) if out and not t.is_alive() else 0
+    return _vk_limit
 
 
 @functools.lru_cache(maxsize=1)

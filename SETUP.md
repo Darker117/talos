@@ -91,6 +91,21 @@ Press **F2** and open **Featured MoE**. These "mixture-of-experts" models are hu
 
 The expected speed (tokens per second) is shown next to each version, so you know before you download hundreds of gigabytes.
 
+The first load of a giant model takes a few minutes: around 4 minutes for DeepSeek-V4.1-Flash on a fast laptop SSD. The **Load weights** bar counts what's been read from the disk.
+
+### AMD Ryzen AI Max laptops and mini PCs (ROG Flow Z13 and others)
+
+The graphics chip uses part of the main memory, and you choose how much: in **Armoury Crate** on ASUS machines, or **Variable Graphics Memory** in AMD Software: Adrenalin Edition on others. Windows needs a restart after a change.
+
+- **For giant models, give the graphics chip the most it allows**: 96 GB on a 128 GB machine. Talos puts the model's busiest parts there.
+- Talos reads the split at every load, so there's nothing to set in Talos.
+- On battery, Windows and Armoury Crate slow the chip down. Plug in and pick a performance mode for the best speed.
+- **Give Windows a big page file.** On these chips the memory a model takes on the graphics side also counts against Windows' memory limit, which is your RAM plus the page file. A 90 GB model needs a page file of about 100 GB on a 128 GB machine. The page file is rarely written to; it only raises the limit. Talos warns you before loading when the page file is too small.
+  1. Open **Settings → System → About → Advanced system settings**.
+  2. Under **Performance**, click **Settings…**, open the **Advanced** tab, and under **Virtual memory** click **Change…**.
+  3. Untick **Automatically manage paging file size for all drives**, pick **C:**, choose **Custom size**, and enter **Initial 98304** and **Maximum 131072** (MB).
+  4. Click **Set**, then **OK**, and restart Windows.
+
 ## Use Talos from other apps
 
 Press **F8** (or type `/server`). Talos runs a local server that works like OpenAI's API, like LM Studio does. In the other app, set the OpenAI base URL to the address shown there, usually:
@@ -129,6 +144,9 @@ Talos fixes most problems by itself while it loads, and shows each fix as a **�
 | Problem | What Talos does |
 |---|---|
 | The model doesn't fit in memory | Uses less of the graphics card, then a shorter context, then a smaller cache, and tries again. |
+| The model is bigger than your RAM | Makes the engine read it from the SSD as it's needed, instead of copying all of it into RAM. |
+| The graphics driver won't make a memory block that big (AMD on Windows: 2 GB) | Plans around the limit: whole layers on the graphics card and a smaller expert cache, or no cache. |
+| Windows' page file is too small for the model (AMD Ryzen AI chips) | Warns before loading and tells you what size to set; see *AMD Ryzen AI Max laptops* above. |
 | The engine can't use your graphics card | Switches to another engine build, reinstalls it, or as a last resort runs on the processor. |
 | The model is newer than the engine | Downloads the newest engine and tries again. |
 | An engine setting isn't supported | Leaves it out and tries again. |
