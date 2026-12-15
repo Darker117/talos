@@ -4,7 +4,8 @@
   dev   github.com/Darker117/talos-dev  private  prereleases tagged vX.Y.Z-dev.N  needs read access to that repo
 
 The dev channel needs a GitHub token. Talos looks for one in this order, and never saves one it borrows:
-  1. Settings -> Updates -> GitHub token (what testers paste: a fine-grained token, Contents: read-only)
+  1. Settings -> Updates -> GitHub token (testers added as collaborators: a classic token with the repo scope;
+     fine-grained tokens can't reach another user's personal repo)
   2. TALOS_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN in the environment
   3. the GitHub CLI's sign-in on this PC (gh auth token)
   4. Git's saved GitHub credential (git credential fill, never prompting)

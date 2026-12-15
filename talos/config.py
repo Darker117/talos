@@ -39,7 +39,7 @@ DEFAULTS: dict[str, Any] = {
     "find_other_apps": True,
     "update_channel": "",        # "" = the channel this build came from; "main" or "dev"
     "update_check": True,        # look for a new Talos every few hours (never installs by itself)
-    "github_token": "",          # dev channel access for testers; the owner's PC borrows the gh sign-in instead     # list GGUFs from LM Studio, Ollama, HF cache, Jan, GPT4All, Downloads
+    "github_token": "",          # dev channel access for testers (classic token, repo scope); else the gh sign-in is borrowed     # list GGUFs from LM Studio, Ollama, HF cache, Jan, GPT4All, Downloads
     "vision": True,              # load the vision projector (mmproj) next to a model so it can see images
     "speculative": True,         # use a drafter model when one sits next to the weights
     "warm_ram": True,            # pre-read the RAM tier into the page cache after load

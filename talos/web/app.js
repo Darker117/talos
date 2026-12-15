@@ -1215,7 +1215,7 @@ async function ovSettings(opts = {}) {
     <div id="updbox" class="wide"></div>
     ${f("update_channel_pick", "Channel", chanPick, u ? `this build: Talos ${esc(u.current)} from the ${esc(u.build.channel)} channel${u.build.commit ? " · " + esc(u.build.commit.slice(0, 7)) : ""}` : "")}
     ${f("github_token", "GitHub token (dev channel)", `<input class="in" id="s-github_token" type="password" style="width:300px" placeholder="${s.github_token_set ? esc(s.github_token) : "github_pat_… (only for the dev channel)"}" value="">`,
-      "Testers: a fine-grained token with <i>Contents: read-only</i> on Darker117/talos-dev. Stored on this PC, only sent to api.github.com. Leave it empty on a PC signed in with the GitHub CLI (gh): Talos uses that sign-in.")}
+      "Testers added to Darker117/talos-dev: a classic token with the <i>repo</i> scope. Stored on this PC, only sent to api.github.com. Leave it empty on a PC signed in with the GitHub CLI (gh auth login): Talos uses that sign-in.")}
     ${f("update_check", "Look for updates every few hours", chk("update_check"), "Talos never installs by itself: it tells you, and you choose")}
     <div class="h">Serving engine</div>
     ${f("engine", "Engine", sel("engine", ["llamacpp", "vllm"]), "llama.cpp runs anything on anything (VRAM + RAM + SSD tiers). vLLM serves many users at once on a GPU server.")}

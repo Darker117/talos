@@ -102,7 +102,7 @@ Talos looks for a new version every few hours and tells you; it never installs b
 
 The dev channel needs a GitHub token that can read Darker117/talos-dev. Talos looks for one in this order and never saves one it borrows:
 
-1. Settings → Updates → *GitHub token*: for testers. Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with access to Darker117/talos-dev and *Contents: Read-only*.
+1. Settings → Updates → *GitHub token*: for testers who have been added to Darker117/talos-dev as collaborators. Use a [classic token](https://github.com/settings/tokens/new) with the `repo` scope (GitHub's fine-grained tokens can't reach someone else's personal repo), or skip the token and sign in with `gh auth login` instead.
 2. `TALOS_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` in the environment.
 3. The GitHub CLI's sign-in on this PC (`gh auth token`): on a PC signed in with `gh auth login`, the dev channel just works.
 4. Git's saved GitHub sign-in (`git credential fill`, never prompting).
