@@ -337,10 +337,13 @@ def install(setup: Path, relaunch: bool = True, wait_pid: int | None = None) -> 
     app = paths.install_dir() / "Talos.exe"
     log = paths.logs_dir() / "update.log"
     script = updates_dir() / "apply-update.ps1"
+    started = updates_dir() / "apply-update.started"
+    started.unlink(missing_ok=True)
     args = f'/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG="{log}"'
     script.write_text("\n".join([
         "# Written by Talos: finish an update once Talos has exited.",
         "$ErrorActionPreference = 'SilentlyContinue'",
+        f"Set-Content -LiteralPath {_ps(started)} -Value $PID",  # tells Talos the helper is running
         f"$waitFor = {int(wait_pid or os.getpid())}",
         "for ($i = 0; $i -lt 240; $i++) { if (-not (Get-Process -Id $waitFor)) { break }; Start-Sleep -Milliseconds 500 }",
         "Start-Sleep -Seconds 1",
@@ -349,14 +352,21 @@ def install(setup: Path, relaunch: bool = True, wait_pid: int | None = None) -> 
         f"if ($p.ExitCode -ne 0) {{ Start-Process -FilePath {_ps(setup)} }}  # silent install failed: show the wizard",
         "",
     ]), encoding="utf-8")
-    flags = 0x00000008 | 0x00000200 | NO_WINDOW  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    # Its own hidden console (CREATE_NO_WINDOW) in its own process group. Not DETACHED_PROCESS: Windows
+    # PowerShell exits at once without a console, and the update would never run.
+    flags = 0x00000200 | NO_WINDOW
     cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
            "-WindowStyle", "Hidden", "-File", str(script)]
     try:  # leave any job object a terminal put us in, so closing that terminal can't kill the install
         subprocess.Popen(cmd, creationflags=flags | 0x01000000, close_fds=True, cwd=str(updates_dir()))
     except OSError:  # the job doesn't allow breakaway: the helper still outlives Talos itself
         subprocess.Popen(cmd, creationflags=flags, close_fds=True, cwd=str(updates_dir()))
-    return script
+    for _ in range(100):  # Talos only closes once the helper is really running
+        if started.exists():
+            return script
+        time.sleep(0.15)
+    raise UpdateError("the installer helper didn't start, so Talos stays open. Run the downloaded installer "
+                      f"yourself: {setup}")
 
 
 def _apply(relaunch: bool) -> None:
