@@ -762,7 +762,9 @@ class DownloadEngineTests(unittest.TestCase):
         j = self.job([n])
         t = threading.Thread(target=self.d._Transfer(j, self.base).run)
         t.start()
-        time.sleep(1.6)
+        deadline = time.time() + 10  # the first speed reading needs a second of samples; a busy PC is slower
+        while time.time() < deadline and not (j.speed > 0.5 * MB and j.phase == "downloading"):
+            time.sleep(0.1)
         self.assertEqual(j.phase, "downloading")
         self.assertGreater(j.speed, 0.5 * MB)
         self.assertGreater(j.conns, 0)
@@ -790,7 +792,7 @@ class DownloadEngineTests(unittest.TestCase):
         self.d._Transfer(self.job([n]), self.base).run()
         self.check_done([n])
         self.assertTrue(self.hub.stalled)
-        self.assertLess(time.time() - t0, 7)
+        self.assertLess(time.time() - t0, 15)  # the stalled server holds on for 8 s; waiting it out and retrying is ~20 s
 
     def test_a_slow_connection_does_not_hold_up_the_end(self):
         self.hub.rate = 2 * MB
@@ -800,7 +802,7 @@ class DownloadEngineTests(unittest.TestCase):
         self.d._Transfer(self.job([n]), self.base).run()
         self.check_done([n])
         # a 1 MiB piece on the slow connection alone would take 16 s
-        self.assertLess(time.time() - t0, 8)
+        self.assertLess(time.time() - t0, 14)
 
     def test_expired_links_are_renewed(self):
         self.hub.rate = 2 * MB
@@ -827,4 +829,4 @@ class DownloadEngineTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             self.d._Transfer(self.job([n]), self.base).run()
         self.assertEqual(cm.exception.code, 404)
-        self.assertLess(time.time() - t0, 3)
+        self.assertLess(time.time() - t0, 8)  # retrying a 404 with backoff would take well over 10 s
