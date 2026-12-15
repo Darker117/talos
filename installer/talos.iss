@@ -70,6 +70,7 @@ Source: "..\dist\Talos\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Source: "..\vendor\llama-vulkan\*"; DestDir: "{app}\backend\llama-vulkan"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\talos\web\guide.html"; DestDir: "{app}"; DestName: "Setup Guide.html"; Flags: ignoreversion
 
 [Icons]

@@ -129,6 +129,12 @@ Without Actions (or to ship by hand), `.\tools\release.ps1 -Channel dev` or `-Ch
 
 Requires Python 3.11+. The script installs PyInstaller and Pillow into `.venv`, and Inno Setup through winget if it is missing. For development: `.venv\Scripts\python tools\dev_server.py` serves the UI from `.talos-dev\`.
 
+## License
+
+Talos is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You may use, change and share it for any noncommercial purpose: personal use, hobby projects, study, research, and use by charities, schools, public research bodies and government. Any commercial use needs separate permission from the copyright holder ([Darker117](https://github.com/Darker117)). If you pass Talos on, include `LICENSE.md` with it, including its `Required Notice:` line.
+
+Bundled third-party components (llama.cpp and others) keep their own licenses: see `THIRD-PARTY-NOTICES.txt`. The models you run come with their own licenses too.
+
 ## Credits
 
 Talos uses [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) as its compute kernel. The tiered expert placement follows ideas from [Project Maya](https://github.com/mw00/project-maya) and [Strata](https://github.com/ro99/strata). The terminal layout was inspired by [Hermes Agent](https://github.com/NousResearch/hermes-agent). Talos is not affiliated with any of these projects. See `THIRD-PARTY-NOTICES.txt`.
