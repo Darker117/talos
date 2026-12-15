@@ -1,0 +1,94 @@
+# Builds TalosSetup-<version>.exe and publishes it where the app's updater looks:
+#
+#   push to main in Darker117/talos      (public)  -> release    v<version>         (main channel)
+#   push to dev  in Darker117/talos-dev  (private) -> prerelease v<version>-dev.<n> (dev channel)
+#
+# The same file lives in both repos; the job only runs in those two combinations.
+# A main release is made once per version: bump talos/__init__.py __version__ to ship a new one.
+name: release
+
+on:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: >-
+      (github.repository == 'Darker117/talos' && github.ref == 'refs/heads/main') ||
+      (github.repository == 'Darker117/talos-dev' && github.ref == 'refs/heads/dev')
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Version and channel
+        id: v
+        shell: pwsh
+        run: |
+          $base = (python -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('talos/__init__.py').read()).group(1))").Trim()
+          if ("${{ github.ref_name }}" -eq "main") { $ch = "main"; $ver = $base } else { $ch = "dev"; $ver = "$base-dev.${{ github.run_number }}" }
+          $tag = "v$ver"
+          $skip = "false"
+          if ($ch -eq "main") {
+            gh release view $tag --repo "${{ github.repository }}" *> $null
+            if ($LASTEXITCODE -eq 0) { $skip = "true"; Write-Host "$tag is already released: bump __version__ to ship a new main release" }
+            $global:LASTEXITCODE = 0
+          }
+          "channel=$ch" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "skip=$skip" >> $env:GITHUB_OUTPUT
+
+      - name: Python environment and tests
+        if: steps.v.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python -m pip install --disable-pip-version-check -q -r requirements-build.txt
+          .\.venv\Scripts\python -m unittest discover -s tests
+
+      - name: Inno Setup
+        if: steps.v.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Build the installer
+        if: steps.v.outputs.skip != 'true'
+        shell: pwsh
+        run: ./build.ps1 -Channel ${{ steps.v.outputs.channel }} -Build ${{ github.run_number }} -Commit ${{ github.sha }}
+
+      - name: Publish
+        if: steps.v.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.v.outputs.version }}"
+          $tag = "${{ steps.v.outputs.tag }}"
+          $exe = "dist/TalosSetup-$ver.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          if ("${{ steps.v.outputs.channel }}" -eq "main") {
+            gh release create $tag $exe --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Talos $ver" --generate-notes --latest
+          } else {
+            $subject = (git log -1 --pretty=%s)
+            $notes = "Dev build $ver from $("${{ github.sha }}".Substring(0, 7)): $subject"
+            gh release create $tag $exe --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Talos $ver" --notes $notes --prerelease
+            # keep the newest 10 dev builds
+            $old = gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isPrerelease,createdAt | ConvertFrom-Json |
+              Where-Object { $_.isPrerelease } | Sort-Object createdAt -Descending | Select-Object -Skip 10
+            foreach ($r in $old) { gh release delete $r.tagName --repo "${{ github.repository }}" --yes --cleanup-tag }
+          }

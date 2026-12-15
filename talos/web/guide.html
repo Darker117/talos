@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Talos setup guide</title>
+<style>
+  :root {
+    --bg: #0b0a1f; --bg2: #120f2e; --line: #2b2560; --title: #c4b5fd; --accent: #8ab4ff;
+    --border: #7c6cf0; --text: #ece9ff; --dim: #a29ed6; --ok: #5eead4; --warn: #fcd38d; --err: #fb7185;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body {
+    margin: 0; color: var(--text); line-height: 1.6;
+    font: 15px/1.6 "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
+    background:
+      radial-gradient(1px 1px at 12% 18%, #fff 50%, transparent 51%),
+      radial-gradient(1px 1px at 78% 9%, #c4b5fd 50%, transparent 51%),
+      radial-gradient(1.5px 1.5px at 64% 31%, #8ab4ff 50%, transparent 51%),
+      radial-gradient(1px 1px at 33% 47%, #fff 50%, transparent 51%),
+      radial-gradient(1px 1px at 88% 58%, #c4b5fd 50%, transparent 51%),
+      radial-gradient(1.5px 1.5px at 7% 72%, #8ab4ff 50%, transparent 51%),
+      radial-gradient(1px 1px at 52% 83%, #fff 50%, transparent 51%),
+      radial-gradient(1px 1px at 93% 92%, #8ab4ff 50%, transparent 51%),
+      radial-gradient(ellipse 70% 45% at 70% 0%, rgba(124, 108, 240, .22), transparent 70%),
+      radial-gradient(ellipse 60% 40% at 10% 100%, rgba(56, 189, 248, .12), transparent 70%),
+      var(--bg);
+    background-attachment: fixed;
+  }
+  main { max-width: 780px; margin: 0 auto; padding: 40px 22px 80px; }
+  header { display: flex; gap: 18px; align-items: center; margin-bottom: 8px; }
+  header svg { width: 64px; height: 64px; flex: none; }
+  h1 { color: var(--title); font-size: 26px; margin: 0; letter-spacing: .5px; }
+  .lede { color: var(--dim); margin: 4px 0 0; }
+  h2 { color: var(--title); font-size: 19px; margin: 44px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  h2 .n { color: var(--accent); margin-right: 10px; }
+  h3 { color: var(--accent); font-size: 15px; margin: 22px 0 6px; }
+  p { margin: 10px 0; }
+  a { color: var(--accent); }
+  ol, ul { padding-left: 24px; margin: 8px 0; }
+  li { margin: 6px 0; }
+  li::marker { color: var(--border); }
+  code, kbd {
+    font: inherit; font-size: 14px; background: var(--bg2); border: 1px solid var(--line);
+    border-radius: 4px; padding: 1px 6px; color: var(--title); white-space: nowrap;
+  }
+  kbd { color: var(--text); border-bottom-width: 2px; }
+  pre {
+    background: var(--bg2); border: 1px solid var(--line); border-left: 3px solid var(--border);
+    border-radius: 6px; padding: 12px 14px; overflow-x: auto; margin: 10px 0; color: var(--title);
+  }
+  pre code { background: none; border: 0; padding: 0; white-space: pre; }
+  .see {
+    border: 1px solid var(--line); border-left: 3px solid var(--accent); background: rgba(18, 15, 46, .7);
+    border-radius: 6px; padding: 10px 14px; margin: 12px 0; color: var(--dim);
+  }
+  .see b { color: var(--text); font-weight: normal; }
+  .tip { border-left-color: var(--ok); }
+  .warn { border-left-color: var(--warn); }
+  .ok { color: var(--ok); } .w { color: var(--warn); } .e { color: var(--err); } .d { color: var(--dim); }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 14px; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { color: var(--title); font-weight: normal; }
+  td:first-child { color: var(--text); width: 38%; }
+  td { color: var(--dim); }
+  .toc { display: flex; flex-wrap: wrap; gap: 8px; margin: 22px 0 0; }
+  .toc a { text-decoration: none; border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font-size: 13px; background: rgba(18, 15, 46, .6); }
+  .toc a:hover { border-color: var(--border); }
+  footer { margin-top: 56px; color: var(--dim); font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <svg viewBox="0 0 256 256" role="img" aria-label="Talos logo">
+    <defs>
+      <radialGradient id="bg" cx="50%" cy="38%" r="70%"><stop offset="0" stop-color="#23233a"/><stop offset="1" stop-color="#0e0e18"/></radialGradient>
+      <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFEE99"/><stop offset=".45" stop-color="#FFD700"/><stop offset="1" stop-color="#D9A800"/></linearGradient>
+      <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFD866"/><stop offset=".5" stop-color="#FFBF00"/><stop offset="1" stop-color="#D49400"/></linearGradient>
+      <linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#EBA86A"/><stop offset=".5" stop-color="#CD7F32"/><stop offset="1" stop-color="#9E5A24"/></linearGradient>
+    </defs>
+    <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+    <rect x="11" y="11" width="234" height="234" rx="51" fill="none" stroke="#CD7F32" stroke-opacity=".55" stroke-width="4"/>
+    <path d="M36 78 C58 72 76 67 92 66 L212 66 Q221 66 221 75 L221 97 Q221 106 212 106 L108 106 C80 106 54 95 36 78 Z" fill="url(#g1)"/>
+    <rect x="116" y="118" width="80" height="30" rx="6" fill="url(#g2)"/>
+    <rect x="90" y="160" width="132" height="32" rx="8" fill="url(#g3)"/>
+    <path d="M188 28 L192 40 L204 44 L192 48 L188 60 L184 48 L172 44 L184 40 Z" fill="#FFF8DC"/>
+  </svg>
+  <div>
+    <h1>Set up Talos</h1>
+    <p class="lede">Run big AI models on your own PC. About 5 minutes, plus the time a model takes to download.</p>
+  </div>
+</header>
+
+<nav class="toc">
+  <a href="#need">What you need</a><a href="#install">1 · Install</a><a href="#first">2 · First start</a>
+  <a href="#get">3 · Get a model</a><a href="#gguf">GGUF files</a><a href="#vision">Pictures</a><a href="#load">4 · Loading</a><a href="#chat">5 · Chat</a>
+  <a href="#big">Giant models</a><a href="#apps">Other apps</a><a href="#cli">Terminal</a>
+  <a href="#updates">Updates</a><a href="#fix">If something goes wrong</a><a href="#remove">Uninstall</a>
+</nav>
+
+<h2 id="need">What you need</h2>
+<ul>
+  <li>Windows 10 or 11 (64-bit).</li>
+  <li>A graphics card helps a lot: <b>NVIDIA</b>, <b>AMD</b> or <b>Intel</b> all work. No graphics card also works, just slower.</li>
+  <li>Disk space for models. The starter model is 0.8 GB; big models are 20 to 400 GB. An NVMe SSD makes giant models much faster.</li>
+  <li>Internet to download models. After that, Talos works offline.</li>
+</ul>
+
+<h2 id="install"><span class="n">1</span>Install</h2>
+<ol>
+  <li>Double-click <code>TalosSetup-0.1.0.exe</code>.</li>
+  <li>If Windows says <b>"Windows protected your PC"</b>: click <b>More info</b>, then <b>Run anyway</b>.
+      Windows shows this for new apps that aren't code-signed yet.</li>
+  <li>Click <b>Next</b>, then <b>Install</b>. You don't need to be an administrator.
+      Tick <b>Add talos-cli to PATH</b> if you want Talos in any terminal.</li>
+  <li>Leave <b>Launch Talos</b> ticked and click <b>Finish</b>.</li>
+</ol>
+
+<h2 id="first"><span class="n">2</span>First start</h2>
+<p>Talos opens and checks your graphics card. You don't install drivers or Python.</p>
+<ul>
+  <li><b>AMD</b> or <b>Intel</b> graphics built into the processor: ready straight away.</li>
+  <li><b>NVIDIA</b> or <b>Intel Arc</b>: Talos downloads the engine made for that card once, in the background.
+      You can watch it under <kbd>F5</kbd> (GPUs &amp; backends) and start getting a model meanwhile.</li>
+</ul>
+
+<h2 id="get"><span class="n">3</span>Get a model</h2>
+<p>The easiest way: type this in the message box at the bottom and press <kbd>Enter</kbd>.</p>
+<pre><code>/get bartowski/granite-3.1-1b-a400m-instruct-GGUF</code></pre>
+<p>That's a small 0.8 GB starter model. For any other model, use one of these in the same box:</p>
+<ul>
+  <li><b>Paste a Hugging Face link</b>: copy the address from your browser while you're on the model's page.</li>
+  <li><b>Type a name</b>, like <code>qwen3 30b a3b</code>. Talos searches Hugging Face and takes the best match.</li>
+  <li><b>Use a .gguf file</b> you already have: see <a href="#gguf">GGUF files you already have</a> just below.</li>
+</ul>
+<p>Prefer clicking? Press <kbd>F2</kbd>, open <b>Get any model</b>, paste, click <b>Find it</b>, then <b>Download &amp; run</b>.
+   Every model page also has a <b>Get the best version for my PC</b> button.</p>
+<div class="see tip"><b>What Talos does for you:</b> picks the version that fits your PC and tells you why,
+  finds a GGUF version when a repo only has full-size weights, downloads it, and <b>loads it by itself</b> when the download finishes.
+  If the download stops (internet drops, PC sleeps, Talos closes), it carries on where it left off.</div>
+
+<h2 id="gguf">GGUF files you already have</h2>
+<p>GGUF is the model file format Talos runs (the same one LM Studio, Ollama and llama.cpp use). If you already
+   downloaded models, you don't need to download them again:</p>
+<ul>
+  <li><b>From LM Studio, Ollama, Jan, GPT4All or the Hugging Face cache, or in your Downloads folder:</b> do nothing.
+      Talos finds them by itself and lists them under <kbd>F2</kbd> → <b>On this PC</b>, tagged with the app they came from.
+      Click <b>Load</b>. They run where they are: Talos never copies, moves or deletes them.</li>
+  <li><b>Anywhere else:</b> drag the <code>.gguf</code> file onto the Talos window, or double-click it in File Explorer
+      (right-click → <b>Run in Talos</b> also works), or type <code>/open</code> and pick it.</li>
+  <li><b>Models split into parts</b> (<code>…-00001-of-00003.gguf</code>): open any part. Talos uses the whole set.</li>
+</ul>
+<p>Click <b>Info</b> next to a model to see what's inside the file: architecture, parameters, how many experts it
+   has and how many each word uses, the quant and bits per weight, the trained context, and whether it has a vision
+   projector or a drafter next to it. <b>Hide</b> takes a model off the list without touching the file; <b>Rescan</b>
+   looks again; Settings → <i>Use GGUFs from other apps</i> turns the search off.</p>
+
+<h2 id="vision">Show it a picture</h2>
+<p>Models with a vision projector (an <code>mmproj-…gguf</code> file next to the model) can look at images. They're
+   tagged <b>vision</b> in <b>F2</b>, and when one is loaded the bar at the bottom shows <b>◉ vision</b>.</p>
+<ul>
+  <li>Click <b>+ image</b> next to the message box, press <b>Ctrl+V</b> to paste a screenshot, or drag a picture onto the window.</li>
+  <li>Type your question, or just press Enter: Talos asks it to describe the picture.</li>
+  <li>In the terminal version: <code>/image C:\path\photo.png what's in this?</code></li>
+</ul>
+<p>If you get a model from Hugging Face, Talos downloads its vision projector with it. If the projector won't load,
+   Talos runs the model without images and tells you.</p>
+
+<h2 id="load"><span class="n">4</span>Watch it load</h2>
+<p>A card shows each loading step with a progress bar:</p>
+<div class="see">
+  <span class="ok">✓</span> <b>Check the engine</b> · which engine and graphics card<br>
+  <span class="ok">✓</span> <b>Plan memory</b> · what goes on the GPU, in RAM and on the SSD, and the expected speed<br>
+  <span class="ok">✓</span> <b>Start llama.cpp</b><br>
+  <span style="color:var(--accent)">◐</span> <b>Load weights</b> <span style="color:var(--accent)">██████████░░░░░</span> 62%<br>
+  <span class="d">○ Set up the KV cache</span><br>
+  <span class="d">○ Warm up</span><br>
+  <span class="w">⚕ Fixed: …</span> <span class="d">a line like this means Talos hit a problem and fixed it.</span>
+</div>
+
+<h2 id="chat"><span class="n">5</span>Chat</h2>
+<p>Type a message and press <kbd>Enter</kbd>. <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line, <kbd>Esc</kbd> stops the answer.
+   Type <code>/</code> to see every command, or <code>/help</code> for the list.</p>
+
+<h2 id="big">Giant models (DeepSeek-V4.1-Flash and friends)</h2>
+<p>Press <kbd>F2</kbd> and open <b>Featured MoE</b>. These "mixture-of-experts" models are huge, but each word only uses a small part of them.
+   Talos keeps the parts every word needs on the graphics card, and streams the rest from RAM and the SSD, keeping the most-used
+   parts cached on the graphics card. Before you download, each version shows how it will run:</p>
+<table>
+  <tr><th>Label</th><th>Meaning</th></tr>
+  <tr><td><span class="ok">●</span> fits in VRAM</td><td>All on the graphics card: fastest.</td></tr>
+  <tr><td><span style="color:var(--accent)">●</span> fits with RAM</td><td>Part in RAM: good speed.</td></tr>
+  <tr><td><span class="w">●</span> streams from SSD</td><td>Works, but slower. A faster SSD means faster answers.</td></tr>
+</table>
+<p>The expected speed (tokens per second) is shown next to each version, so you know before you download hundreds of gigabytes.</p>
+
+<h2 id="apps">Use Talos from other apps</h2>
+<p>Press <kbd>F8</kbd> (or type <code>/server</code>). Talos runs a local server that works like OpenAI's API, like LM Studio does.
+   In the other app, set the OpenAI base URL to the address shown there, usually:</p>
+<pre><code>http://127.0.0.1:1234/v1</code></pre>
+<p>If LM Studio is already using port 1234, Talos uses 1235 and tells you. Models load by themselves when an app asks for one.</p>
+
+<h2 id="cli">The terminal version</h2>
+<p>Start menu → <b>Talos Terminal</b>, or run <code>talos-cli</code> in any terminal if you ticked "Add to PATH".
+   Everything above works there too: paste a link at the <code>❯</code> prompt, <code>/get</code>, <code>/doctor</code>, <code>/guide</code>.</p>
+<pre><code>talos-cli get https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF
+talos-cli doctor</code></pre>
+
+<h2 id="updates">Updates</h2>
+<p>Talos checks for a new version every few hours. When there is one, a <b>⇡ Talos x.y.z is out</b> button shows at the
+   top: click it, then <b>Install</b>. Talos closes, installs the update and opens again in about a minute. Your models,
+   chats and settings stay.</p>
+<p>Settings → <b>Updates</b> picks the channel: <b>Main</b> (stable, for everyone) or <b>Dev</b> (preview builds, for
+   people with access to the private Darker117/talos-dev repo). For Dev, paste a GitHub token there, or sign in once
+   with the GitHub CLI (<code>gh auth login</code>) and Talos uses that. In the terminal: <code>talos-cli update</code>.</p>
+
+<h2 id="fix">If something goes wrong</h2>
+<p>Talos fixes most problems by itself while it loads, and shows each fix as a <span class="w">⚕ Fixed</span> line:</p>
+<table>
+  <tr><th>Problem</th><th>What Talos does</th></tr>
+  <tr><td>The model doesn't fit in memory</td><td>Uses less of the graphics card, then a shorter context, then a smaller cache, and tries again.</td></tr>
+  <tr><td>The engine can't use your graphics card</td><td>Switches to another engine build, reinstalls it, or as a last resort runs on the processor.</td></tr>
+  <tr><td>The model is newer than the engine</td><td>Downloads the newest engine and tries again.</td></tr>
+  <tr><td>An engine setting isn't supported</td><td>Leaves it out and tries again.</td></tr>
+  <tr><td>A download fails</td><td>Retries with growing pauses, and resumes after a restart.</td></tr>
+  <tr><td>A model file is damaged</td><td>Finds the broken file, downloads just that file again, then loads.</td></tr>
+</table>
+<p>Still stuck? Type this in the message box:</p>
+<pre><code>/doctor</code></pre>
+<p>It checks the engine, graphics card, disk space, downloads, model files and internet, and fixes what it can.
+   If something needs you, it says so in plain words. The usual ones:</p>
+<ul>
+  <li><b>Update your graphics driver</b>: NVIDIA app, AMD Software: Adrenalin Edition, or Intel Graphics Software.</li>
+  <li><b>Free up disk space</b>, or choose another models folder in Settings (<kbd>F6</kbd>).</li>
+  <li><b>Gated models</b> (some Llama and Gemma models): accept the license on huggingface.co, then paste your
+      Hugging Face token in Settings (<kbd>F6</kbd>). Talos only ever sends it to huggingface.co.</li>
+</ul>
+<p class="d">For the technical details, <code>/logs</code> shows the engine's log.</p>
+
+<h2 id="remove">Uninstall</h2>
+<p>Windows Settings → Apps → Installed apps → <b>Talos</b> → Uninstall. Talos asks whether to also delete your downloaded
+   models and chats; choose <b>No</b> to keep them for a later reinstall. Models you saved in another folder are never touched.</p>
+
+<footer>Talos · this guide also opens with <code>/guide</code> in the app</footer>
+</main>
+</body>
+</html>

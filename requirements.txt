@@ -1,0 +1,3 @@
+# runtime (the engine itself is llama.cpp's llama-server, fetched by Talos)
+rich>=14
+prompt_toolkit>=3.0.40

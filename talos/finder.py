@@ -1,0 +1,330 @@
+"""GGUF models that other apps already downloaded: LM Studio, Ollama, the Hugging Face cache, Jan,
+GPT4All, and loose files in Downloads.
+
+Talos runs them where they are. It never copies, moves or deletes them: removing one from Talos's
+list only hides it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import string
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from . import config, gguf, hub, paths
+
+TTL = 30.0          # seconds a scan stays fresh
+MIN_SIZE = 20 << 20  # smaller .gguf files are vocab/test files, not models
+_lock = threading.Lock()
+_cache: dict[str, Any] = {"t": 0.0, "items": []}
+_ollama_quant: dict[tuple[str, int, float], str] = {}
+
+
+# --------------------------------------------------------------------------- where other apps keep models
+
+def _home() -> Path:
+    return Path(os.environ.get("TALOS_FINDER_HOME") or Path.home())
+
+
+def _env_dir(name: str) -> list[Path]:
+    v = os.environ.get(name)
+    return [Path(v)] if v else []
+
+
+def lmstudio_dirs() -> list[Path]:
+    home = _home()
+    out: list[Path] = []
+    try:  # LM Studio lets people move its models folder; its settings say where
+        s = json.loads((home / ".lmstudio" / "settings.json").read_text(encoding="utf-8"))
+        f = s.get("downloadsFolder") if isinstance(s, dict) else None
+        if isinstance(f, str) and f.strip():
+            out.append(Path(f.strip()))
+    except (OSError, ValueError):
+        pass
+    return out + [home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models"]
+
+
+def hf_cache_dirs() -> list[Path]:
+    home = _home()
+    out = _env_dir("HF_HUB_CACHE")
+    if os.environ.get("HF_HOME"):
+        out.append(Path(os.environ["HF_HOME"]) / "hub")
+    return out + [home / ".cache" / "huggingface" / "hub"]
+
+
+def jan_dirs() -> list[Path]:
+    home = _home()
+    appdata = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+    return [appdata / "Jan" / "data" / "models", appdata / "Jan" / "data" / "llamacpp" / "models",
+            home / "jan" / "models"]
+
+
+def gpt4all_dirs() -> list[Path]:
+    home = _home()
+    local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    return [local / "nomic.ai" / "GPT4All"]
+
+
+def ollama_dir() -> Path:
+    return Path(os.environ.get("OLLAMA_MODELS") or _home() / ".ollama" / "models")
+
+
+SOURCES: list[tuple[str, Any, int]] = [  # (app name, folders, how deep to look)
+    ("LM Studio", lmstudio_dirs, 5),
+    ("Hugging Face cache", hf_cache_dirs, 6),
+    ("Jan", jan_dirs, 4),
+    ("GPT4All", gpt4all_dirs, 2),
+    ("Downloads", lambda: [_home() / "Downloads"], 2),
+]
+
+
+# --------------------------------------------------------------------------- scanning
+
+def _walk(root: Path, depth: int):
+    """Yield .gguf files under root, at most `depth` folders deep, skipping hidden folders."""
+    stack = [(root, 0)]
+    while stack:
+        d, lvl = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        if e.is_dir():
+                            if lvl < depth and not e.name.startswith((".", "$")) and e.name != "node_modules":
+                                stack.append((Path(e.path), lvl + 1))
+                        elif e.name.lower().endswith(".gguf"):
+                            yield Path(e.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def is_main_file(p: Path) -> bool:
+    """The first (or only) file of a model, not a vision projector, drafter, vocab or later split part."""
+    name = p.name.lower()
+    if hub.is_aux_file(name) or name.startswith("ggml-vocab"):
+        return False
+    m = gguf.SPLIT_RE.match(p.name)
+    if m and int(m.group("idx")) != 1:
+        return False
+    try:
+        return m is not None or p.stat().st_size >= MIN_SIZE
+    except OSError:
+        return False
+
+
+def _repo_of(app: str, root: Path, p: Path) -> str:
+    try:
+        rel = p.relative_to(root).parts
+    except ValueError:
+        return ""
+    if app == "LM Studio" and len(rel) >= 3:       # models/<owner>/<repo>/<file>
+        return f"{rel[0]}/{rel[1]}"
+    if app == "Hugging Face cache" and rel and rel[0].startswith("models--"):
+        bits = rel[0][len("models--"):].split("--", 1)  # models--owner--name/snapshots/<rev>/<file>
+        return "/".join(bits)
+    return ""
+
+
+def _ollama() -> list[dict[str, Any]]:
+    """Ollama keeps each model as a GGUF 'blob' with no file extension; its manifests name them."""
+    root = ollama_dir()
+    man = root / "manifests"
+    out: list[dict[str, Any]] = []
+    if not man.is_dir():
+        return out
+    for mf in man.rglob("*"):
+        try:
+            if not mf.is_file():
+                continue
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        rel = mf.relative_to(man).parts  # registry.ollama.ai/library/qwen3/30b
+        if len(rel) < 3:
+            continue
+        tag = f"{rel[-2]}:{rel[-1]}"
+        if rel[-3] != "library":
+            tag = f"{rel[-3]}/{tag}"
+        weights = mmproj = None
+        for layer in data.get("layers", []) if isinstance(data, dict) else []:
+            digest = str(layer.get("digest", "")).replace(":", "-")
+            blob = root / "blobs" / digest
+            mt = layer.get("mediaType", "")
+            if mt == "application/vnd.ollama.image.model":
+                weights = blob
+            elif mt == "application/vnd.ollama.image.projector":
+                mmproj = blob
+        if weights and gguf.is_gguf(weights):
+            out.append({"path": str(weights), "app": "Ollama", "repo": "", "name": tag,
+                        "mmproj": str(mmproj) if mmproj and mmproj.exists() else None})
+    return out
+
+
+def ollama_quant(path: Path) -> str:
+    """Ollama blobs have no quant in their name: read it from the GGUF header (cached)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return "?"
+    key = (str(path), st.st_size, st.st_mtime)
+    if key not in _ollama_quant:
+        try:
+            _ollama_quant[key] = gguf.read_local(path).file_type_name or "?"
+        except (gguf.GGUFError, OSError):
+            _ollama_quant[key] = "?"
+    return _ollama_quant[key]
+
+
+def scan(force: bool = False) -> list[dict[str, Any]]:
+    """Every model file other apps keep on this PC: [{path, app, repo, name?, mmproj?}]."""
+    with _lock:
+        if not force and time.time() - _cache["t"] < TTL:
+            return list(_cache["items"])
+    own = config.models_dir().resolve()
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for app, dirs, depth in SOURCES:
+        for root in dirs():
+            if not root.is_dir():
+                continue
+            for p in _walk(root, depth):
+                try:
+                    real = p.resolve()
+                except OSError:
+                    continue
+                key = str(real).lower()
+                if key in seen or own in real.parents or not is_main_file(p):
+                    continue
+                seen.add(key)
+                items.append({"path": str(p), "app": app, "repo": _repo_of(app, root, p)})
+    for it in _ollama():
+        key = str(Path(it["path"]).resolve()).lower()
+        if key not in seen:
+            seen.add(key)
+            items.append(it)
+    with _lock:
+        _cache.update(t=time.time(), items=items)
+    return list(items)
+
+
+def forget() -> None:
+    with _lock:
+        _cache["t"] = 0.0
+
+
+# --------------------------------------------------------------------------- hidden list
+
+def _hidden_file() -> Path:
+    return paths.app_dir() / "hidden_models.json"
+
+
+def hidden() -> list[str]:
+    try:
+        return [p for p in json.loads(_hidden_file().read_text(encoding="utf-8")) if isinstance(p, str)]
+    except (OSError, ValueError):
+        return []
+
+
+def hide(path: str) -> None:
+    cur = hidden()
+    if path not in cur:
+        cur.append(path)
+        _hidden_file().write_text(json.dumps(cur, indent=1), encoding="utf-8")
+
+
+def unhide(path: str) -> None:
+    cur = [p for p in hidden() if p.lower() != path.lower()]
+    _hidden_file().write_text(json.dumps(cur, indent=1), encoding="utf-8")
+
+
+def unhide_all() -> int:
+    n = len(hidden())
+    try:
+        _hidden_file().unlink()
+    except OSError:
+        pass
+    return n
+
+
+# --------------------------------------------------------------------------- dropped files
+
+SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "appdata",
+             "system volume information", "node_modules", "recovery", "perflogs", "msocache"}
+
+
+def locate(name: str, size: int | None = None, budget: float = 8.0) -> str | None:
+    """Find where a file dropped on the window lives. The browser only tells us its name and size,
+    so look in the usual places: known model folders, then the user's folders, then each drive."""
+    name_l = name.lower()
+
+    def ok(p: Path) -> bool:
+        try:
+            return p.name.lower() == name_l and (size is None or p.stat().st_size == size)
+        except OSError:
+            return False
+
+    from . import models  # late: models imports this module
+    for first in [it["path"] for it in scan()] + models.externals():
+        for part in gguf.split_siblings(Path(first)):  # a dropped "part 2 of 3" is still that model
+            if ok(part):
+                return str(part)
+    for p in config.models_dir().rglob(name):
+        if ok(p):
+            return str(p)
+    home = _home()
+    roots = [r for _, dirs, _ in SOURCES for r in dirs()]  # other apps' folders (some are hidden dot-folders)
+    roots += [home / d for d in ("Downloads", "Desktop", "Documents", "OneDrive", "Videos", "Models", "models")]
+    roots += [home / x for x in os.listdir(home) if x.lower().startswith("onedrive")] if home.is_dir() else []
+    roots += [Path(f"{d}:\\") for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")] if os.name == "nt" else [Path("/")]
+    deadline = time.time() + budget
+    done: set[str] = set()
+    for root in roots:
+        key = str(root).lower()
+        if key in done or not root.is_dir():
+            continue
+        done.add(key)
+        stack = [(root, 0)]
+        while stack:
+            if time.time() > deadline:
+                return None
+            d, lvl = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if lvl < 6 and e.name.lower() not in SKIP_DIRS and not e.name.startswith("."):
+                                    stack.append((Path(e.path), lvl + 1))
+                            elif e.name.lower() == name_l and ok(Path(e.path)):
+                                return e.path
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return None
+
+
+def pick_file() -> str | None:
+    """Windows' own Open dialog, on top of the Talos window. Returns the chosen path or None."""
+    if os.name != "nt":
+        return None
+    import subprocess
+    ps = ("Add-Type -AssemblyName System.Windows.Forms;"
+          "$o = New-Object System.Windows.Forms.Form -Property @{TopMost=$true; ShowInTaskbar=$false};"
+          "$d = New-Object System.Windows.Forms.OpenFileDialog;"
+          "$d.Title = 'Open a GGUF model';"
+          "$d.Filter = 'GGUF models (*.gguf)|*.gguf|All files (*.*)|*.*';"
+          "$d.InitialDirectory = [Environment]::GetFolderPath('UserProfile') + '\\Downloads';"
+          "if ($d.ShowDialog($o) -eq 'OK') { [Console]::Out.Write($d.FileName) }")
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8", timeout=900, creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() or None

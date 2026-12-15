@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en" data-skin="twilight">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Talos</title>
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon.png" type="image/png" sizes="64x64">
+  <link rel="apple-touch-icon" href="icon-256.png">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<canvas id="galaxy" aria-hidden="true"></canvas>
+<div id="app">
+  <header id="topbar">
+    <div class="brand"><img src="logo.svg" alt=""><span>Talos</span><small id="ver"></small></div>
+    <nav>
+      <button data-cmd="/models" title="Models (F2)"><kbd>F2</kbd>Models</button>
+      <button data-cmd="/engine" title="Engine & memory plan (F3)"><kbd>F3</kbd>Engine</button>
+      <button data-cmd="/downloads" title="Downloads (F4)"><kbd>F4</kbd>Downloads</button>
+      <button data-cmd="/gpu" title="GPUs & backends (F5)"><kbd>F5</kbd>GPU</button>
+      <button data-cmd="/settings" title="Settings (F6)"><kbd>F6</kbd>Settings</button>
+      <button data-cmd="/history" title="Chats (F7)"><kbd>F7</kbd>Chats</button>
+      <button data-cmd="/server" title="Local API server for other apps (F8)"><kbd>F8</kbd>Server</button>
+    </nav>
+    <div class="spacer"></div>
+    <span id="engine-pill" class="pill">idle</span>
+    <span id="dl-pill" class="pill" hidden></span>
+    <span id="up-pill" class="pill up" hidden title="A new Talos is out: click to see it"></span>
+  </header>
+
+  <main id="term">
+    <section id="banner"></section>
+    <section id="transcript"></section>
+  </main>
+
+  <div id="composer">
+    <div class="rule"></div>
+    <div id="attach" hidden></div>
+    <div class="row">
+      <span class="ps">❯</span>
+      <textarea id="input" rows="1" placeholder="Message the model, or type / for commands" spellcheck="false"></textarea>
+      <button id="clip" title="Attach an image (or paste one with Ctrl+V, or drop it on the window)">+ image</button>
+      <input type="file" id="imgpick" accept="image/*" multiple hidden>
+    </div>
+    <div class="hints">
+      <span><b>enter</b> send</span><span><b>shift+enter</b> newline</span><span><b>/</b> commands</span>
+      <span><b>ctrl+p</b> palette</span><span><b>esc</b> stop</span><span><b>ctrl+v</b> image</span><span><b>F2</b> models</span>
+    </div>
+  </div>
+  <footer id="statusbar"></footer>
+</div>
+
+<div id="slash" hidden></div>
+<div id="overlay" hidden><div class="sheet"><header><h2 id="ov-title"></h2><div class="tabs" id="ov-tabs"></div><button class="x" id="ov-close" title="Close (Esc)">✕ esc</button></header><div class="body" id="ov-body"></div></div></div>
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+vendor/
+.talos-dev/
+.claude/
+talos/_build.json
+*.part
+

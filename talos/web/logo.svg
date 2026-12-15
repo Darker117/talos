@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Talos">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="38%" r="70%">
+      <stop offset="0" stop-color="#23233a"/>
+      <stop offset="1" stop-color="#0e0e18"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFEE99"/><stop offset=".45" stop-color="#FFD700"/><stop offset="1" stop-color="#D9A800"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD866"/><stop offset=".5" stop-color="#FFBF00"/><stop offset="1" stop-color="#D49400"/>
+    </linearGradient>
+    <linearGradient id="bronze" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#EBA86A"/><stop offset=".5" stop-color="#CD7F32"/><stop offset="1" stop-color="#9E5A24"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+  <rect x="11" y="11" width="234" height="234" rx="51" fill="none" stroke="#CD7F32" stroke-opacity=".55" stroke-width="4"/>
+  <!-- anvil built from three memory strata: VRAM (gold), RAM (amber), SSD (bronze) -->
+  <path d="M36 78 C58 72 76 67 92 66 L212 66 Q221 66 221 75 L221 97 Q221 106 212 106 L108 106 C80 106 54 95 36 78 Z" fill="url(#gold)"/>
+  <rect x="116" y="118" width="80" height="30" rx="6" fill="url(#amber)"/>
+  <rect x="90" y="160" width="132" height="32" rx="8" fill="url(#bronze)"/>
+  <path d="M188 28 L192 40 L204 44 L192 48 L188 60 L184 48 L172 44 L184 40 Z" fill="#FFF8DC"/>
+</svg>
