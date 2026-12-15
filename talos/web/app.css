@@ -68,9 +68,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 [data-skin="twilight"] #galaxy { display: block; }
 [data-skin="twilight"] #topbar { background: rgba(18, 15, 45, .86); }
 [data-skin="twilight"] .panel, [data-skin="twilight"] .resp { background: rgba(11, 9, 32, .34); }
+/* the twilight logo is drawn in its own colours (tools/make_icons.py), the same artwork as the desktop icon */
 [data-skin="twilight"] .welcome .hero img, [data-skin="twilight"] #topbar .brand img, [data-skin="twilight"] .resp > .rlabel img {
-  filter: hue-rotate(215deg) saturate(1.3) brightness(1.08); }
-[data-skin="twilight"] .welcome .hero img { filter: hue-rotate(215deg) saturate(1.3) brightness(1.08) drop-shadow(0 0 22px rgba(167, 139, 250, .35)); }
+  content: url("logo-twilight.svg"); }
+[data-skin="twilight"] .welcome .hero img { filter: drop-shadow(0 0 22px rgba(167, 139, 250, .35)); }
 [data-skin="twilight"] .card.feat { box-shadow: inset 0 0 0 1px rgba(167, 139, 250, .14); }
 [data-skin="twilight"] #overlay { background: rgba(6, 4, 20, .66); }
 

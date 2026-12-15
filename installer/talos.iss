@@ -97,6 +97,8 @@ Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.gguf\shell\Talos\co
 Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".gguf"; ValueData: ""; Flags: uninsdeletekey
 
 [Run]
+; Windows keeps old icons in a cache: ask it to redraw shortcuts with the new one (also after an update)
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait skipifdoesntexist
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\Setup Guide.html"; Description: "Open the setup guide (5 easy steps)"; Flags: shellexec nowait postinstall skipifsilent unchecked
 
