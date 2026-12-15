@@ -81,6 +81,19 @@ def _gpu_bw(name: str, integrated: bool) -> float:
     return 90.0 if integrated else 300.0
 
 
+def quiet_error_dialogs() -> None:
+    """Windows: no "missing DLL" or crash dialogs from llama.cpp. Talos starts it with no window, so such a
+    dialog is invisible and the process waits on it forever (a CUDA build missing its runtime, say).
+    Child processes inherit the mode: they fail fast instead, and Talos reads the error."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
+            ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
+        except Exception:
+            pass
+
+
 def _vendor(text: str) -> str:
     t = text.upper()
     if "NVIDIA" in t or "VEN_10DE" in t or "GEFORCE" in t or "RTX" in t:
@@ -223,94 +236,133 @@ def _nvidia_smi() -> list[GPU]:
 # --------------------------------------------------------------------------- public
 
 _lock = threading.Lock()
-_cached: Hardware | None = None
-_cached_devs: list[dict] | None = None
+_base: Hardware | None = None        # the machine itself (PowerShell, nvidia-smi), before llama.cpp's device list
+_devs: list[dict] = []               # the newest device list llama.cpp gave ([] = none yet, or it saw no GPU)
+_cached: Hardware | None = None      # _base with _devs merged in: what everyone uses
+_probing = threading.Event()         # set while the slow machine probe runs
 REPROBE_S = 600  # full probe (PowerShell, nvidia-smi) at most every 10 minutes
 
 
 def probe(force: bool = False, backend_devices: list[dict] | None = None) -> Hardware:
-    """Probe the machine (cached). backend_devices comes from `llama-server --list-devices`."""
-    global _cached, _cached_devs
+    """Probe the machine (cached). backend_devices comes from `llama-server --list-devices`.
+
+    The slow part (PowerShell and nvidia-smi, a few seconds) runs at most every 10 minutes. A new device list
+    from llama.cpp, or new free-memory numbers in it, only re-merges: it never repeats the slow part."""
+    global _base, _devs, _cached
     with _lock:
-        if (_cached and not force and backend_devices in (None, _cached_devs)
-                and time.time() - _cached.probed_at < REPROBE_S):
-            _refresh_live(_cached)  # cheap: free RAM and disk change while Talos runs
-            return _cached
-        hw = Hardware(os=f"{platform.system()} {platform.release()}", probed_at=time.time())
-        hw.threads = os.cpu_count() or 1
-        hw.cores = max(1, hw.threads // 2)
-        hw.cpu = platform.processor() or "CPU"
-        hw.ram_total, hw.ram_available = memory()
-        models_dir = str(config.models_dir())
+        if backend_devices is not None:
+            _devs = list(backend_devices)
+        if force or _base is None or time.time() - _base.probed_at >= REPROBE_S:
+            _probing.set()
+            try:
+                _base = _probe_machine()
+            finally:
+                _probing.clear()
+        else:
+            _refresh_live(_base)
+        _cached = _finish(_base, _devs)
+        return _cached
+
+
+def last() -> Hardware | None:
+    """The newest probe without waiting for one that is running (None until the first one finishes)."""
+    return _cached
+
+
+def probing() -> bool:
+    return _probing.is_set()
+
+
+def placeholder() -> Hardware:
+    """What Talos knows before the first probe finishes: memory and disk, no GPUs yet."""
+    hw = Hardware(os=f"{platform.system()} {platform.release()}", cpu=platform.processor() or "CPU")
+    hw.threads = os.cpu_count() or 1
+    hw.cores = max(1, hw.threads // 2)
+    _refresh_live(hw)
+    return hw
+
+
+def _finish(base: Hardware, devs: list[dict]) -> Hardware:
+    """The machine probe with llama.cpp's device names and free memory merged in (cheap: no processes)."""
+    import dataclasses
+    hw = dataclasses.replace(base, gpus=[dataclasses.replace(g) for g in base.gpus], notes=list(base.notes))
+    gpus = _merge_backend(hw.gpus, devs) if devs else hw.gpus
+    for g in gpus:
+        if g.integrated:
+            # A unified-memory GPU: plan against its dedicated carve-out. When the
+            # carve-out is tiny the GPU borrows system RAM, so it shares the RAM budget.
+            if g.dedicated >= 2 * GB:
+                cap = g.dedicated
+            else:
+                cap, g.shares_ram = hw.ram_total // 2, True
+            g.vram_total = cap
+            g.vram_free = min(g.vram_free or cap, cap)
+    hw.gpus = gpus
+    return hw
+
+
+def _probe_machine() -> Hardware:
+    hw = Hardware(os=f"{platform.system()} {platform.release()}", probed_at=time.time())
+    hw.threads = os.cpu_count() or 1
+    hw.cores = max(1, hw.threads // 2)
+    hw.cpu = platform.processor() or "CPU"
+    hw.ram_total, hw.ram_available = memory()
+    models_dir = str(config.models_dir())
+    try:
+        du = shutil.disk_usage(models_dir)
+        hw.disk_free, hw.disk_total = du.free, du.total
+    except OSError:
+        pass
+
+    # nvidia-smi can take a few seconds (a laptop waking its GPU): ask it while PowerShell runs
+    nv_box: dict[str, list[GPU]] = {}
+    nv_thread = threading.Thread(target=lambda: nv_box.update(gpus=_nvidia_smi()), daemon=True, name="talos-nvsmi")
+    nv_thread.start()
+
+    reg_gpus: list[GPU] = []
+    if sys.platform == "win32":
         try:
-            du = shutil.disk_usage(models_dir)
-            hw.disk_free, hw.disk_total = du.free, du.total
-        except OSError:
+            d = _windows_details(models_dir)
+            hw.cpu = (d.get("cpu") or hw.cpu).strip()
+            hw.cores = int(d.get("cores") or hw.cores)
+            hw.threads = int(d.get("threads") or hw.threads)
+            raw = d.get("gpus") or []
+            if isinstance(raw, dict):
+                raw = [raw]
+            for g in raw:
+                name = str(g.get("name") or "GPU")
+                if re.search(r"Basic Display|Remote Display|Virtual|Parsec|Meta Virtual", name, re.I):
+                    continue
+                vendor = _vendor(f"{name} {g.get('id') or ''}")
+                ded = int(g.get("mem") or 0)
+                integ = _is_integrated(name, vendor, ded)
+                reg_gpus.append(GPU(name, vendor, ded, ded, ded, integ, "", _gpu_bw(name, integ)))
+            media, bus = str(d.get("media") or ""), str(d.get("bus") or "")
+            if "NVMe" in bus:
+                hw.disk_kind, hw.ssd_gbs = "NVMe SSD", 3.5
+            elif media == "HDD" or "HDD" in media:
+                hw.disk_kind, hw.ssd_gbs = "HDD", 0.15
+            elif media:
+                hw.disk_kind, hw.ssd_gbs = "SATA SSD", 0.5
+        except Exception as e:  # probe must never crash the app
+            hw.notes.append(f"windows probe failed: {e}")
+    elif sys.platform.startswith("linux"):
+        try:
+            hw.cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo")
+                           if l.startswith("model name")), hw.cpu)
+            hw.avx2 = "avx2" in open("/proc/cpuinfo").read()
+        except Exception:
             pass
 
-        reg_gpus: list[GPU] = []
-        if sys.platform == "win32":
-            try:
-                d = _windows_details(models_dir)
-                hw.cpu = (d.get("cpu") or hw.cpu).strip()
-                hw.cores = int(d.get("cores") or hw.cores)
-                hw.threads = int(d.get("threads") or hw.threads)
-                raw = d.get("gpus") or []
-                if isinstance(raw, dict):
-                    raw = [raw]
-                for g in raw:
-                    name = str(g.get("name") or "GPU")
-                    if re.search(r"Basic Display|Remote Display|Virtual|Parsec|Meta Virtual", name, re.I):
-                        continue
-                    vendor = _vendor(f"{name} {g.get('id') or ''}")
-                    ded = int(g.get("mem") or 0)
-                    integ = _is_integrated(name, vendor, ded)
-                    reg_gpus.append(GPU(name, vendor, ded, ded, ded, integ, "", _gpu_bw(name, integ)))
-                media, bus = str(d.get("media") or ""), str(d.get("bus") or "")
-                if "NVMe" in bus:
-                    hw.disk_kind, hw.ssd_gbs = "NVMe SSD", 3.5
-                elif media == "HDD" or "HDD" in media:
-                    hw.disk_kind, hw.ssd_gbs = "HDD", 0.15
-                elif media:
-                    hw.disk_kind, hw.ssd_gbs = "SATA SSD", 0.5
-            except Exception as e:  # probe must never crash the app
-                hw.notes.append(f"windows probe failed: {e}")
-        elif sys.platform.startswith("linux"):
-            try:
-                hw.cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo")
-                               if l.startswith("model name")), hw.cpu)
-                hw.avx2 = "avx2" in open("/proc/cpuinfo").read()
-            except Exception:
-                pass
+    nv_thread.join(20)
+    nv = nv_box.get("gpus") or []
+    hw.gpus = nv + [g for g in reg_gpus if g.vendor != "nvidia" or not nv]
 
-        nv = _nvidia_smi()
-        gpus = nv + [g for g in reg_gpus if g.vendor != "nvidia" or not nv]
-
-        if backend_devices:
-            gpus = _merge_backend(gpus, backend_devices)
-        elif _cached and _cached.gpus and any(g.device for g in _cached.gpus) and not force:
-            gpus = _cached.gpus
-
-        for g in gpus:
-            if g.integrated:
-                # A unified-memory GPU: plan against its dedicated carve-out. When the
-                # carve-out is tiny the GPU borrows system RAM, so it shares the RAM budget.
-                if g.dedicated >= 2 * GB:
-                    cap = g.dedicated
-                else:
-                    cap, g.shares_ram = hw.ram_total // 2, True
-                g.vram_total = cap
-                g.vram_free = min(g.vram_free or cap, cap)
-        hw.gpus = gpus
-
-        if re.search(r"AI MAX|Strix Halo|M\d (Max|Ultra)", hw.cpu, re.I):
-            hw.ram_gbs = 120.0
-        elif hw.ram_total >= 192 * GB:
-            hw.ram_gbs = 150.0
-        _cached = hw
-        if backend_devices:
-            _cached_devs = backend_devices
-        return hw
+    if re.search(r"AI MAX|Strix Halo|M\d (Max|Ultra)", hw.cpu, re.I):
+        hw.ram_gbs = 120.0
+    elif hw.ram_total >= 192 * GB:
+        hw.ram_gbs = 150.0
+    return hw
 
 
 def _refresh_live(hw: Hardware) -> None:

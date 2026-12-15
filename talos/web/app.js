@@ -30,7 +30,7 @@ const COMMANDS = [
   ["/load", "<model> load a model (llama.cpp)"], ["/serve", "<owner/repo> serve with vLLM (multi-user)"],
   ["/unload", "stop the loaded model"], ["/plan", "[model] show the memory plan"], ["/engine", "engine, plan and logs"],
   ["/downloads", "download queue"], ["/server", "[start|stop] local API server for other apps (like LM Studio)"],
-  ["/gpu", "GPU vendor check and backends"], ["/settings", "settings"],
+  ["/gpu", "GPU vendor check and backends"], ["/settings", "settings"], ["/token", "add a GitHub token for the dev channel"],
   ["/logs", "backend log"], ["/new", "new chat"], ["/history", "saved chats"], ["/title", "<text> rename chat"],
   ["/retry", "regenerate last answer"], ["/undo", "remove last exchange"], ["/clear", "clear the screen"],
   ["/system", "<prompt> set system prompt for this chat"], ["/ctx", "<tokens> default context length"],
@@ -45,9 +45,19 @@ const S = {
 
 // ------------------------------------------------------------------------------------------- api
 async function api(path, opts = {}) {
-  const o = { headers: { "Content-Type": "application/json" }, ...opts };
+  const { timeout, ...rest } = opts;
+  const o = { headers: { "Content-Type": "application/json" }, ...rest };
   if (o.body && typeof o.body !== "string") o.body = JSON.stringify(o.body);
-  const r = await fetch(path, o);
+  let timer = null;
+  if (timeout && !o.signal) {
+    const ctl = new AbortController();
+    o.signal = ctl.signal;
+    timer = setTimeout(() => ctl.abort(), timeout);
+  }
+  let r;
+  try { r = await fetch(path, o); }
+  catch (e) { throw e.name === "AbortError" ? new Error("Talos took too long to answer") : e; }
+  finally { clearTimeout(timer); }
   let data = null;
   try { data = await r.json(); } catch { /* empty */ }
   if (!r.ok) throw new Error((data && (data.error?.message || data.error)) || r.statusText);
@@ -152,7 +162,8 @@ function renderBanner() {
 
   let right = "";
   if (hw) {
-    const gpus = hw.gpus?.length ? hw.gpus.map((g) => `${esc(g.name.replace(/\(TM\)|\(R\)/g, ""))} · ${gb(g.vram_total, 0)}${g.device ? " · " + esc(g.device) : ""}`).join("<br>") : "none (CPU only)";
+    const gpus = (hw.gpus?.length ? hw.gpus.map((g) => `${esc(g.name.replace(/\(TM\)|\(R\)/g, ""))} · ${gb(g.vram_total, 0)}${g.device ? " · " + esc(g.device) : ""}`).join("<br>") : hw.probing ? "" : "none (CPU only)")
+      + (hw.probing ? `${hw.gpus?.length ? "<br>" : ""}<span class="c-mid">looking for GPUs…</span>` : "");
     right += `<div class="sec">Hardware</div><div class="kv"><span class="k">gpu</span><span>${gpus}</span>
       <span class="k">cpu</span><span>${esc((hw.cpu || "").replace(/\s+/g, " "))} · ${hw.cores}c/${hw.threads}t</span>
       <span class="k">ram</span><span>${gb(hw.ram_total, 0)} · ~${Math.round(hw.ram_gbs)} GB/s</span>
@@ -241,9 +252,14 @@ function renderStatus() {
 }
 
 // ------------------------------------------------------------------------------------------- polling
+let polling = false;
 async function poll() {
+  // One at a time: the window polls every second, and stacked polls used to use up the browser's six
+  // connections to Talos, so Settings and everything else waited behind them.
+  if (polling) return;
+  polling = true;
   try {
-    const st = await api("/api/status");
+    const st = await api("/api/status", { timeout: 15000 });
     const prevState = S.status?.engine?.state;
     S.status = st;
     const carded = st.engine?.steps?.length && st.engine.kind !== "vllm";
@@ -258,14 +274,17 @@ async function poll() {
     renderLoad(st.engine);
     if (prevState !== st.engine?.state || Date.now() - S.lastModelsAt > 15000) await refreshModels();
     renderStatus();
-    if (prevState !== st.engine?.state) renderBanner();
+    const gpuKey = (st.hardware?.gpus || []).map((g) => g.name + g.device + g.vram_total).join() + st.hardware?.probing;
+    if (prevState !== st.engine?.state || gpuKey !== S.gpuKey) { S.gpuKey = gpuKey; renderBanner(); }
     $("#ver").textContent = "v" + st.version;
   } catch (e) {
     $("#statusbar").innerHTML = `<span class="seg c-crit">Talos server not reachable: ${esc(e.message)}</span>`;
+  } finally {
+    polling = false;
   }
 }
 async function refreshModels() {
-  try { S.models = (await api("/api/models")).models; S.lastModelsAt = Date.now(); renderBanner(); } catch { /* ignore */ }
+  try { S.models = (await api("/api/models", { timeout: 30000 })).models; S.lastModelsAt = Date.now(); renderBanner(); } catch { /* ignore */ }
 }
 
 // ------------------------------------------------------------------------------------------- transcript
@@ -767,6 +786,7 @@ async function runCommand(line) {
     }
     case "/gpu": case "/backend": case "/hw": return openOverlay("gpu");
     case "/settings": case "/config": return openOverlay("settings");
+    case "/token": return openOverlay("settings", { focus: "token" });
     case "/logs": return openOverlay("logs");
     case "/new": case "/reset": newSession(); renderTranscript(); return feed("info", "new chat");
     case "/history": return openOverlay("history");
@@ -1211,9 +1231,16 @@ async function ovGpu() {
 
 // ---- settings
 async function ovSettings(opts = {}) {
-  const s = (S.settings = await api("/api/settings"));
+  body().innerHTML = `<div class="dimtxt">loading settings…</div>`;
+  let s;
+  try { s = S.settings = await api("/api/settings", { timeout: 10000 }); }
+  catch (e) {
+    body().innerHTML = `<div class="note warn">Settings didn't load: ${esc(e.message)}. <button class="btn" id="sretry">Try again</button></div>`;
+    $("#sretry").onclick = () => ovSettings(opts);
+    return;
+  }
   let u = null;
-  try { u = await api("/api/update"); } catch {}
+  try { u = await api("/api/update", { timeout: 10000 }); } catch {}
   const f = (key, label, input, help = "") => `<label for="s-${key}">${label}</label>${input}${help ? `<div class="help">${help}</div>` : ""}`;
   const txt = (k, w = "100%") => `<input class="in" id="s-${k}" style="width:${w}" value="${esc(s[k] ?? "")}">`;
   const sel = (k, opts) => `<select class="in" id="s-${k}">${opts.map((o) => `<option value="${o}" ${String(s[k]) === String(o) ? "selected" : ""}>${o}</option>`).join("")}</select>`;
@@ -1223,8 +1250,8 @@ async function ovSettings(opts = {}) {
     <div class="h" id="upd-h">Updates</div>
     <div id="updbox" class="wide"></div>
     ${f("update_channel_pick", "Channel", chanPick, u ? `this build: Talos ${esc(u.current)} from the ${esc(u.build.channel)} channel${u.build.commit ? " · " + esc(u.build.commit.slice(0, 7)) : ""}` : "")}
-    ${f("github_token", "GitHub token (dev channel)", `<input class="in" id="s-github_token" type="password" style="width:300px" placeholder="${s.github_token_set ? esc(s.github_token) : "github_pat_… (only for the dev channel)"}" value="">`,
-      "Testers added to Darker117/talos-dev: a classic token with the <i>repo</i> scope. Stored on this PC, only sent to api.github.com. Leave it empty on a PC signed in with the GitHub CLI (gh auth login): Talos uses that sign-in.")}
+    ${f("github_token", "GitHub token (dev channel)", `<span class="toolbar" style="margin:0"><input class="in" id="s-github_token" type="password" autocomplete="off" style="width:300px" placeholder="${s.github_token_set ? "saved: " + esc(s.github_token) : "ghp_… (only for the dev channel)"}" value=""><button class="btn" id="tok-use">Use token</button>${s.github_token_set ? `<button class="btn" id="tok-clear">Forget it</button>` : ""}</span>`,
+      "Testers added to Darker117/talos-dev: a classic token with the <i>repo</i> scope. Paste it and press <b>Use token</b> (or Enter): Talos saves it, switches to the Dev channel and checks for a build. Stored on this PC, only sent to api.github.com. A PC signed in with the GitHub CLI (gh auth login) needs none.")}
     ${f("update_check", "Look for updates every few hours", chk("update_check"), "Talos never installs by itself: it tells you, and you choose")}
     <div class="h">Serving engine</div>
     ${f("engine", "Engine", sel("engine", ["llamacpp", "vllm"]), "llama.cpp runs anything on anything (VRAM + RAM + SSD tiers). vLLM serves many users at once on a GPU server.")}
@@ -1319,13 +1346,50 @@ async function ovSettings(opts = {}) {
     };
   };
   draw(u);
+  const tokIn = $("#s-github_token");
+  const pickChan = (c) => $$("input[name=uchan]").forEach((r) => { r.checked = r.value === c; r.closest("label").classList.toggle("on", r.checked); });
+  const useToken = async () => {
+    const t = tokIn.value.trim();
+    if (!t) { toast("paste the token first", true); tokIn.focus(); return; }
+    draw({ ...u, state: "checking", error: null });
+    try {
+      await api("/api/update", { method: "POST", body: { action: "token", token: t }, timeout: 30000 });
+      u = await api("/api/update", { method: "POST", body: { action: "channel", channel: "dev" }, timeout: 30000 });
+      tokIn.value = "";
+      tokIn.placeholder = "saved: …" + t.slice(-4);
+      pickChan("dev");
+      draw(u);
+      toast(u.error ? "token saved, but: " + u.error : "token saved · dev channel", !!u.error);
+    } catch (e) { draw(u); toast(e.message, true); }
+  };
+  $("#tok-use").onclick = useToken;
+  tokIn.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); useToken(); } };
+  const tc = $("#tok-clear");
+  if (tc) tc.onclick = async () => {
+    try {
+      await api("/api/update", { method: "POST", body: { action: "token", token: "" }, timeout: 30000 });
+      tokIn.placeholder = "ghp_… (only for the dev channel)";
+      tc.hidden = true;
+      toast("token forgotten");
+      draw(await api("/api/update", { timeout: 10000 }));
+    } catch (e) { toast(e.message, true); }
+  };
   for (const r of $$("input[name=uchan]")) r.onchange = async () => {
     $$(".chan label").forEach((l) => l.classList.toggle("on", l.querySelector("input").checked));
     draw({ ...u, state: "checking", error: null });
-    draw(await api("/api/update", { method: "POST", body: { action: "channel", channel: r.value } }));
+    try {
+      // a token pasted but not saved yet goes with the switch, so Dev doesn't fail for lack of it
+      if (r.value === "dev" && tokIn.value.trim()) {
+        await api("/api/update", { method: "POST", body: { action: "token", token: tokIn.value.trim() }, timeout: 30000 });
+        tokIn.value = "";
+      }
+      u = await api("/api/update", { method: "POST", body: { action: "channel", channel: r.value }, timeout: 30000 });
+      draw(u);
+    } catch (e) { draw(u); toast(e.message, true); }
   };
   if (!u.checked && u.state !== "checking") $("#ucheck").click();
   if (opts.focus === "updates") $("#upd-h").scrollIntoView({ block: "start" });
+  if (opts.focus === "token") { tokIn.scrollIntoView({ block: "center" }); tokIn.focus(); }
 }
 
 // ---- logs, help, history

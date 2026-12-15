@@ -50,7 +50,7 @@ ANVIL = [
 ]
 FACES = ["(•̀ᴗ•́)و", "(ง •̀_•́)ง", "ᕦ(ò_óˇ)ᕤ", "(⌐■_■)", "(｡•̀ᴗ-)✧", "ʕ•ᴥ•ʔ"]
 VERBS = ["forging", "smelting", "hammering", "tempering", "casting", "annealing"]
-SLASH = ["/help", "/get", "/open", "/info", "/rescan", "/image", "/update", "/doctor", "/guide", "/models", "/abliterated", "/search", "/download", "/load", "/serve", "/server", "/unload", "/plan", "/status", "/gpu",
+SLASH = ["/help", "/get", "/open", "/info", "/rescan", "/image", "/update", "/token", "/doctor", "/guide", "/models", "/abliterated", "/search", "/download", "/load", "/serve", "/server", "/unload", "/plan", "/status", "/gpu",
          "/backend", "/downloads", "/users", "/ctx", "/new", "/system", "/retry", "/undo", "/clear", "/quit"]
 
 
@@ -262,13 +262,15 @@ def show_update(con, st: dict) -> None:
 def update_cli(con, check_only: bool, chan: str | None) -> int:
     """talos-cli update: talks to a running Talos if there is one (it restarts itself), else updates from here."""
     from . import server, update
-    if chan:
-        config.update({"update_channel": "" if chan == "auto" else chan})
     port = int(config.get("port"))
     if server.running(port=port):
+        if chan:  # a running Talos keeps its settings in memory: switch through it, not behind its back
+            Client(port).call("POST", "/api/update", {"action": "channel", "channel": "" if chan == "auto" else chan})
         chat = Chat(con, Client(port))
         chat.update("" if check_only else "now")
         return 0
+    if chan:
+        config.update({"update_channel": "" if chan == "auto" else chan})
     try:
         st = update.check()
     except update.UpdateError:
@@ -307,6 +309,44 @@ def update_cli(con, check_only: bool, chan: str | None) -> int:
         return 1
     update.install(box["setup"], relaunch=False)
     feed(con, "⇡", f"installing Talos {rel['version']} in the background; open Talos again in a minute", OK)
+    return 0
+
+
+def token_cli(con, clear: bool, stay: bool) -> int:
+    """talos-cli token: save a GitHub token for the dev channel (typed hidden), switch to Dev and check."""
+    import getpass
+    from . import server, update
+    if clear:
+        tok = ""
+    else:
+        feed(con, "ℹ", "paste a GitHub token with access to Darker117/talos-dev (classic, repo scope). "
+                       "It won't show as you paste; press Enter after.", DIM)
+        try:
+            tok = getpass.getpass("  ┊ token: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 1
+        if not tok:
+            feed(con, "✗", "nothing pasted: no change", ERR)
+            return 1
+    port = int(config.get("port"))
+    if server.running(port=port):  # a running Talos keeps its settings in memory: go through it
+        cl = Client(port)
+        cl.call("POST", "/api/update", {"action": "token", "token": tok})
+        st = cl.call("POST", "/api/update", {"action": "channel", "channel": "dev"}) if tok and not stay else \
+            cl.call("GET", "/api/update")
+    else:
+        config.update({"github_token": tok, **({"update_channel": "dev"} if tok and not stay else {})})
+        update.token(force=True)
+        try:
+            st = update.check()
+        except update.UpdateError:
+            st = update.status()
+    feed(con, "✓", "token forgotten" if not tok else f"token saved (ends …{tok[-4:]})", OK)
+    show_update(con, st)
+    if tok and st.get("error"):
+        return 1
+    if st.get("available"):
+        feed(con, "⇡", "get it with: talos-cli update", OK)
     return 0
 
 
@@ -574,6 +614,7 @@ class Chat:
                              ("/image <file> [question]", "show an image to a vision model (sends now with a question)"),
                              ("/doctor", "check everything and fix what Talos can"), ("/guide", "the 4-step setup guide"),
                              ("/update [now|main|dev]", "check for a new Talos, install it, or switch channel"),
+                             ("/token [clear]", "add a GitHub token for the dev channel (typed hidden)"),
                              ("/models [featured]", "installed / curated MoE models"), ("/abliterated", "abliterated (uncensored) builds"), ("/search <q>", "search Hugging Face"),
                              ("/download <repo> <quant>", "download a model"), ("/load <model>", "load with llama.cpp"),
                              ("/serve <repo>", "serve with vLLM (multi-user)"), ("/unload", "stop the model"),
@@ -653,6 +694,8 @@ class Chat:
             elif cmd in ("/update", "/upgrade"):
                 if self.update(arg) == "quit":
                     return "quit"
+            elif cmd == "/token":
+                token_cli(con, arg == "clear", False)
             elif cmd == "/serve":
                 cl.call("POST", "/api/load", {"model": arg, "engine": "vllm"})
                 self.wait_ready()
@@ -1034,6 +1077,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--check", action="store_true", help="only say whether there is one")
     s.add_argument("--channel", choices=["main", "dev", "auto"], default=None,
                    help="switch channel first (auto = the one this build came from)")
+    s = sub.add_parser("token", help="add a GitHub token for the dev channel (typed hidden), then switch to Dev")
+    s.add_argument("--clear", action="store_true", help="forget the saved token")
+    s.add_argument("--stay", action="store_true", help="save it but stay on the current channel")
     s = sub.add_parser("backend", help="llama.cpp backends")
     s.add_argument("action", nargs="*")
     a = ap.parse_args(argv)
@@ -1078,6 +1124,8 @@ def main(argv: list[str] | None = None) -> None:
         return guide(con)
     if a.cmd == "update":
         return update_cli(con, a.check, a.channel)
+    if a.cmd == "token":
+        return token_cli(con, a.clear, a.stay)
     cl = ensure_server()
     chat = Chat(con, cl)
     if a.cmd is None:

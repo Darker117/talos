@@ -125,7 +125,27 @@ def sees_gpu(exe: str) -> bool:
     return any(not d["name"].upper().startswith("CPU") for d in devices(exe))
 
 
+_last_active: dict[str, Any] = {"set": False, "value": None}
+
+
+def last_active() -> dict[str, Any] | None:
+    """The build active() picked last time, without probing anything (for the status bar, asked every second).
+    Before the first pick it names the first build on disk, so a fresh install doesn't say "no backend"."""
+    if _last_active["set"]:
+        return _last_active["value"]
+    c = candidates()
+    return c[0] if c else None
+
+
 def active(exclude: set[str] | None = None) -> dict[str, Any] | None:
+    """The llama-server to run (see _active), remembered for last_active()."""
+    b = _active(exclude)
+    if not exclude:
+        _last_active.update(set=True, value=b)
+    return b
+
+
+def _active(exclude: set[str] | None = None) -> dict[str, Any] | None:
     """The llama-server to run: the chosen or recommended build, skipping builds that cannot see the GPU.
 
     A build that lists no GPU on a machine that has one would silently run the model on the CPU
@@ -191,7 +211,7 @@ def capabilities(exe: str) -> tuple[set[str], str]:
 
 
 def list_devices(exe: str) -> list[dict[str, Any]]:
-    text = _run(exe, ["--list-devices"], timeout=90)
+    text = _run(exe, ["--list-devices"], timeout=60)
     devs = []
     for m in re.finditer(r"^\s*([A-Za-z]+\d+):\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)", text, re.M):
         devs.append({"name": m.group(1), "desc": m.group(2).strip(), "total_mib": int(m.group(3)),
@@ -210,24 +230,59 @@ def version(exe: str) -> str:
 
 
 def probe_hardware(force: bool = False) -> hardware.Hardware:
-    """Hardware probe enriched with the backend's own device list (cached on disk)."""
+    """Hardware probe enriched with the backend's own device list (cached on disk).
+
+    A build that lists no GPU, or hangs listing them, is remembered as such for 10 minutes: asking again
+    on every request is what used to keep the window waiting."""
     cache = paths.cache_dir() / "devices.json"
     b = active()
     devs = None
     if b and not force:
         try:
             c = json.loads(cache.read_text(encoding="utf-8"))
-            if c.get("exe") == b["exe"] and time.time() - c.get("at", 0) < 3600:
+            ttl = 3600 if c["devices"] else 600
+            if c.get("exe") == b["exe"] and time.time() - c.get("at", 0) < ttl:
                 devs = c["devices"]
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
     if b and devs is None:
+        _listing.set()
         try:
             devs = list_devices(b["exe"])
-            cache.write_text(json.dumps({"exe": b["exe"], "at": time.time(), "devices": devs}), encoding="utf-8")
         except Exception:
-            devs = None
+            devs = []
+        finally:
+            _listing.clear()
+        try:
+            cache.write_text(json.dumps({"exe": b["exe"], "at": time.time(), "devices": devs}), encoding="utf-8")
+        except OSError:
+            pass
     return hardware.probe(force=force, backend_devices=devs)
+
+
+_listing = threading.Event()            # set while llama.cpp lists its devices
+_bg: dict[str, Any] = {"thread": None, "done": 0.0}
+
+
+def hardware_now() -> tuple[hardware.Hardware, bool]:
+    """(hardware, still looking for GPUs) without ever waiting: the window asks every second, and the first
+    look at a new PC (PowerShell, nvidia-smi, llama.cpp's device list) can take a while. A background
+    thread keeps the picture fresh."""
+    t = _bg["thread"]
+    if not (t and t.is_alive()) and time.time() - _bg["done"] > 2:
+        def run() -> None:
+            try:
+                probe_hardware()
+            except Exception:
+                pass
+            finally:
+                _bg["done"] = time.time()
+        _bg["thread"] = threading.Thread(target=run, daemon=True, name="talos-hw")
+        _bg["thread"].start()
+    hw = hardware.last()
+    if hw is None:
+        return hardware.placeholder(), True
+    return hw, hardware.probing() or _listing.is_set()
 
 
 # --------------------------------------------------------------------------- install / update

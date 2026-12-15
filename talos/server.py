@@ -67,12 +67,12 @@ def api_ui(h, q, body):
 @route("GET", "/api/status")
 def api_status(h, q, body):
     UI_SEEN["last"] = time.time()
-    hw = backend.probe_hardware()
-    b = backend.active()
+    hw, looking = backend.hardware_now()  # never waits for a GPU probe: the window asks every second
+    b = backend.last_active()
     dl = DOWNLOADS.list() if DOWNLOADS else []
     return {
         "version": __version__, "release_date": RELEASE_DATE, "uptime": time.time() - STARTED,
-        "engine": ENGINE.status(), "hardware": hw.to_dict(), "backend": b,
+        "engine": ENGINE.status(), "hardware": {**hw.to_dict(), "probing": looking}, "backend": b,
         "backend_install": backend.install_status(),
         "downloads_active": sum(1 for d in dl if d["state"] in ("downloading", "verifying", "queued")),
         "downloads": dl[:6], "models_dir": str(config.models_dir()),
@@ -748,6 +748,7 @@ def start(host: str | None = None, port: int | None = None) -> Server:
         DOWNLOADS.on_done.append(_load_when_done)
     host = host or config.get("host")
     port = int(port or config.get("port"))
+    hardware.quiet_error_dialogs()
     srv = Server((host, port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True, name="talos-http").start()
     if config.get("server_autostart"):

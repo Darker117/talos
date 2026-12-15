@@ -43,6 +43,7 @@ talos-cli                         interactive chat (terminal UI, ASCII galaxy he
 talos-cli get <link | name | .gguf>   get a model in one step, then chat
 talos-cli doctor                  check the setup and fix what Talos can
 talos-cli update [--check] [--channel main|dev]   get the newest Talos
+talos-cli token [--clear]         add a GitHub token for the dev channel (typed hidden), then switch to Dev
 talos-cli guide                   the 4-step guide
 talos-cli search deepseek         search Hugging Face
 talos-cli pull unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ1_S
@@ -102,7 +103,7 @@ Talos looks for a new version every few hours and tells you; it never installs b
 
 The dev channel needs a GitHub token that can read Darker117/talos-dev. Talos looks for one in this order and never saves one it borrows:
 
-1. Settings → Updates → *GitHub token*: for testers who have been added to Darker117/talos-dev as collaborators. Use a [classic token](https://github.com/settings/tokens/new) with the `repo` scope (GitHub's fine-grained tokens can't reach someone else's personal repo), or skip the token and sign in with `gh auth login` instead.
+1. Settings → Updates → *GitHub token* (or `/token`, or `talos-cli token` in a terminal): for testers who have been added to Darker117/talos-dev as collaborators. Paste it and press **Use token**: Talos saves it, switches to Dev and checks. Use a [classic token](https://github.com/settings/tokens/new) with the `repo` scope (GitHub's fine-grained tokens can't reach someone else's personal repo), or skip the token and sign in with `gh auth login` instead.
 2. `TALOS_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` in the environment.
 3. The GitHub CLI's sign-in on this PC (`gh auth token`): on a PC signed in with `gh auth login`, the dev channel just works.
 4. Git's saved GitHub sign-in (`git credential fill`, never prompting).

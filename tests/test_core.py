@@ -921,3 +921,144 @@ class DownloadEngineTests(unittest.TestCase):
             self.d._Transfer(self.job([n]), self.base).run()
         self.assertEqual(cm.exception.code, 404)
         self.assertLess(time.time() - t0, 8)  # retrying a 404 with backoff would take well over 10 s
+
+
+class HardwareProbeTests(unittest.TestCase):
+    """The window asks for status every second: the GPU check must never make it wait (NVIDIA PC bug)."""
+
+    def setUp(self):
+        from talos import hardware
+        self.hw = hardware
+        self.saved = (hardware._base, hardware._devs, hardware._cached, hardware._probe_machine)
+        self.calls = 0
+
+        def fake_machine():
+            self.calls += 1
+            h = Hardware(os="test", cpu="cpu", probed_at=time.time(), ram_total=64 * GB, ram_available=48 * GB)
+            h.gpus = [GPU("NVIDIA GeForce RTX 4090", "nvidia", 24 * GB, 22 * GB, 24 * GB, False, "CUDA0", 1008)]
+            return h
+        hardware._base, hardware._devs, hardware._cached = None, [], None
+        hardware._probe_machine = fake_machine
+
+    def tearDown(self):
+        self.hw._base, self.hw._devs, self.hw._cached, self.hw._probe_machine = self.saved
+
+    def test_device_list_changes_never_repeat_the_slow_probe(self):
+        hw = self.hw
+        hw.probe()
+        dev = {"name": "CUDA0", "desc": "NVIDIA GeForce RTX 4090", "total_mib": 24564, "free_mib": 23000}
+        hw.probe(backend_devices=[dev])
+        hw.probe(backend_devices=[dict(dev, free_mib=21000)])   # free memory moved
+        for _ in range(5):
+            hw.probe(backend_devices=[])                          # a build that lists no GPU
+        self.assertEqual(self.calls, 1, "the slow probe ran again")
+        self.assertEqual([g.name for g in hw.probe().gpus], ["NVIDIA GeForce RTX 4090"],
+                         "an empty device list must not hide the GPU nvidia-smi found")
+        hw.probe(force=True)
+        self.assertEqual(self.calls, 2)
+
+    def test_free_memory_from_llama_cpp_is_merged(self):
+        dev = {"name": "CUDA0", "desc": "NVIDIA GeForce RTX 4090", "total_mib": 24564, "free_mib": 20000}
+        g = self.hw.probe(backend_devices=[dev]).gpus[0]
+        self.assertEqual((g.device, g.vram_free), ("CUDA0", 20000 * 1024 ** 2))
+
+    def test_status_never_waits_for_a_probe(self):
+        from talos import backend
+        saved = backend.probe_hardware
+        started = []
+
+        def slow_probe(force=False):
+            started.append(time.time())
+            time.sleep(1.5)
+            return self.hw.probe()
+        backend.probe_hardware = slow_probe
+        backend._bg.update(thread=None, done=0.0)
+        try:
+            t0 = time.time()
+            hw, looking = backend.hardware_now()
+            self.assertLess(time.time() - t0, 0.5)
+            self.assertTrue(looking, "before the first probe the window should say it's looking")
+            self.assertEqual(hw.gpus, [])
+            backend._bg["thread"].join(5)
+            hw, looking = backend.hardware_now()
+            self.assertEqual([g.name for g in hw.gpus], ["NVIDIA GeForce RTX 4090"])
+            self.assertEqual(len(started), 1, "a second probe started within 2 s of the first")
+        finally:
+            backend.probe_hardware = saved
+            if backend._bg["thread"]:
+                backend._bg["thread"].join(5)
+
+    def test_a_build_that_sees_no_gpu_is_asked_once(self):
+        from talos import backend, paths
+        saved = (backend.active, backend.list_devices)
+        asked = []
+        backend.active = lambda exclude=None: {"exe": "C:/fake/llama-server.exe", "variant": "cuda-13.5"}
+        backend.list_devices = lambda exe: asked.append(exe) or []
+        try:
+            (paths.cache_dir() / "devices.json").unlink(missing_ok=True)
+            for _ in range(4):
+                backend.probe_hardware()
+            self.assertEqual(len(asked), 1, "llama-server --list-devices ran on every request")
+        finally:
+            backend.active, backend.list_devices = saved
+            (paths.cache_dir() / "devices.json").unlink(missing_ok=True)
+
+
+class TokenCliTests(unittest.TestCase):
+    """talos-cli token: for a PC whose Settings panel won't open, or that only has the terminal."""
+
+    def setUp(self):
+        from talos import config
+        self.saved = {k: config.get(k) for k in ("update_channel", "github_token")}
+
+    def tearDown(self):
+        from talos import config, update
+        config.update(self.saved)
+        update._tok.update(at=0.0, token=None, source=None)
+
+    def run_cli(self, typed, clear=False, running=False):
+        import io
+        from unittest import mock
+        from rich.console import Console
+        from talos import cli, server, update
+        calls = []
+
+        class FakeClient:
+            def __init__(self, port):
+                pass
+
+            def call(self, method, path, body=None, timeout=120):
+                calls.append((method, path, body))
+                return {"channel": "dev", "channels": [], "current": "0.2.2", "latest": None, "repo": "Darker117/talos-dev"}
+        con = Console(file=io.StringIO(), width=120)
+        with mock.patch("getpass.getpass", return_value=typed), \
+                mock.patch.object(server, "running", return_value=running), \
+                mock.patch.object(cli, "Client", FakeClient), \
+                mock.patch.object(update, "check", side_effect=lambda chan=None: update.status()):
+            rc = cli.token_cli(con, clear, False)
+        return rc, calls, con.file.getvalue()
+
+    def test_saves_the_token_and_picks_dev(self):
+        from talos import config
+        rc, calls, out = self.run_cli("  ghp_TestOnly1234  ")
+        self.assertEqual((rc, calls), (0, []))
+        self.assertEqual(config.get("github_token"), "ghp_TestOnly1234")
+        self.assertEqual(config.get("update_channel"), "dev")
+        self.assertIn("…1234", out)
+        self.assertNotIn("ghp_TestOnly1234", out, "the token itself must never be printed")
+
+    def test_goes_through_a_running_talos(self):
+        from talos import config
+        config.update({"github_token": ""})
+        rc, calls, _ = self.run_cli("ghp_TestOnly5678", running=True)
+        self.assertEqual([c[2] for c in calls], [{"action": "token", "token": "ghp_TestOnly5678"},
+                                                 {"action": "channel", "channel": "dev"}])
+        self.assertEqual(config.get("github_token"), "", "a running Talos owns its settings: no write behind its back")
+
+    def test_clear_and_empty(self):
+        from talos import config
+        config.update({"github_token": "ghp_old"})
+        self.assertEqual(self.run_cli("")[0], 1)
+        self.assertEqual(config.get("github_token"), "ghp_old", "pasting nothing changes nothing")
+        self.run_cli("", clear=True)
+        self.assertEqual(config.get("github_token"), "")

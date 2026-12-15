@@ -133,9 +133,14 @@ talos-cli update
 
 Talos checks for a new version every few hours. When there is one, a **⇡ Talos x.y.z is out** button shows at the top: click it, then **Install**. Talos closes, installs the update and opens again in about a minute. Your models, chats and settings stay.
 
-Settings → **Updates** picks the channel: **Main** (stable, for everyone) or **Dev** (preview builds, for people with access to the private Darker117/talos-dev repo). For Dev, paste a GitHub token there, or sign in once with the GitHub CLI (`gh auth login`) and Talos uses that.
+Settings → **Updates** picks the channel: **Main** (stable, for everyone) or **Dev** (preview builds, for people with access to the private Darker117/talos-dev repo). For Dev:
 
-In the terminal: `talos-cli update` installs the newest version, `talos-cli update --check` only looks, and `talos-cli update --channel dev` switches channel.
+1. Type `/token` in the message box (or open Settings with **F6** and find *GitHub token*).
+2. Paste your GitHub token and press **Use token**. Talos saves it, switches to Dev and checks for a build.
+
+A PC signed in once with the GitHub CLI (`gh auth login`) needs no token: Talos uses that sign-in.
+
+In the terminal: `talos-cli update` installs the newest version, `talos-cli update --check` only looks, `talos-cli update --channel dev` switches channel, and `talos-cli token` asks for a token (it doesn't show as you paste) and switches to Dev.
 
 ## If something goes wrong
 
@@ -153,6 +158,8 @@ Talos fixes most problems by itself while it loads, and shows each fix as a **�
 | A download fails | Retries with growing pauses, and resumes after a restart. |
 | A download is slow or uneven | Drops connections that lag far behind the others and reopens them, and gets fresh download links if everything goes quiet. Fewer connections (Settings → *Connections per download*) leave more of a slow line for the rest of your PC. |
 | A model file is damaged | Finds the broken file, downloads just that file again, then loads. |
+| The graphics card check is slow, or the engine build can't list your GPU | Keeps the window working while it looks ("looking for GPUs…"), shows the card as soon as Windows or nvidia-smi names it, and asks the engine build again only every 10 minutes. |
+| An engine build is missing a file and would show an error box | Talos turns those boxes off for the engine, so it fails fast and Talos reads the error instead of waiting on a window you can't see. |
 
 Still stuck? Type `/doctor` in the message box. It checks the engine, graphics card, disk space, downloads, model files and internet, and fixes what it can. If something needs you, it says so in plain words. The usual ones:
 
