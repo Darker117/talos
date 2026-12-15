@@ -133,6 +133,7 @@ Talos fixes most problems by itself while it loads, and shows each fix as a **âš
 | The model is newer than the engine | Downloads the newest engine and tries again. |
 | An engine setting isn't supported | Leaves it out and tries again. |
 | A download fails | Retries with growing pauses, and resumes after a restart. |
+| A download is slow or uneven | Drops connections that lag far behind the others and reopens them, and gets fresh download links if everything goes quiet. Fewer connections (Settings â†’ *Connections per download*) leave more of a slow line for the rest of your PC. |
 | A model file is damaged | Finds the broken file, downloads just that file again, then loads. |
 
 Still stuck? Type `/doctor` in the message box. It checks the engine, graphics card, disk space, downloads, model files and internet, and fixes what it can. If something needs you, it says so in plain words. The usual ones:

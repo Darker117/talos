@@ -623,8 +623,7 @@ class Chat:
                 for j in cl.call("GET", "/api/downloads")["downloads"]:
                     pct = 100 * j["done"] / max(1, j["total"])
                     f = round(pct / 4)
-                    con.print(f"  [{TITLE}]{'█' * f}{'░' * (25 - f)}[/] {pct:5.1f}% {j['repo']} {j['label']} [{DIM}]{j['state']}"
-                              f"{' · ' + str(round(j['speed'] / 1e6)) + ' MB/s' if j['speed'] else ''}[/]")
+                    con.print(f"  [{TITLE}]{'█' * f}{'░' * (25 - f)}[/] {pct:5.1f}% {j['repo']} {j['label']} [{DIM}]{_dl_status(j)}[/]")
             elif cmd == "/load":
                 cl.call("POST", "/api/load", {"model": arg, "engine": "llamacpp"})
                 self.wait_ready()
@@ -1115,6 +1114,23 @@ def main(argv: list[str] | None = None) -> None:
         chat.command("/backend " + " ".join(a.action))
 
 
+def _dl_status(j: dict) -> str:
+    """One line on what a download is doing: speed, connections and time left, or why it is waiting."""
+    if j.get("state") != "downloading":
+        return j.get("state") or ""
+    files = f"file {j.get('file_index') or 1} of {j['file_count']} · " if (j.get("file_count") or 0) > 1 else ""
+    phase = j.get("phase") or "starting"
+    if phase == "verifying":
+        return f"{files}checking {round((j.get('verify') or 0) * 100)}%"
+    if phase != "downloading":
+        return f"{files}{phase}…"
+    eta = j.get("eta")
+    left = f" · {int(eta // 3600)}h {int(eta % 3600 // 60):02d}m left" if eta and eta >= 3600 else \
+        f" · {int(eta // 60)}m {int(eta % 60):02d}s left" if eta else ""
+    n = j.get("connections") or 0
+    return f"{files}{(j.get('speed') or 0) / 1e6:.0f} MB/s · {n} connection{'' if n == 1 else 's'}{left}"
+
+
 def _watch_downloads(con, cl: Client, repo: str | None = None, label: str | None = None) -> bool:
     """Live progress bar for one download (or the first active one). True when it finished."""
     from rich.live import Live
@@ -1128,11 +1144,9 @@ def _watch_downloads(con, cl: Client, repo: str | None = None, label: str | None
 
     def view(j):
         pct = j["done"] / max(1, j["total"])
-        eta = (j["total"] - j["done"]) / j["speed"] if j.get("speed") else None
         t = Text("  ┊ ⇣ ", style=LABEL) + _bar(pct, 30, ACCENT)
         t += Text(f" {pct * 100:5.1f}%  {j['done'] / 1e9:.2f}/{j['total'] / 1e9:.2f} GB", style=TEXT)
-        t += Text(f"  {(j.get('speed') or 0) / 1e6:.0f} MB/s" + (f" · {int(eta // 60)}m {int(eta % 60):02d}s left" if eta else "")
-                  + f"  {j['state']}" + (f" · {j['error']}" if j.get("error") else ""), style=DIM)
+        t += Text("  " + _dl_status(j) + (f" · {j['error']}" if j.get("error") else ""), style=DIM)
         return t
     try:
         j = pick()

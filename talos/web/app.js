@@ -221,7 +221,7 @@ function renderStatus() {
   if (dl) {
     const d = (st.downloads || []).find((x) => x.state === "downloading" || x.state === "verifying");
     dp.className = "pill gold";
-    dp.textContent = d ? `⇣ ${Math.round((d.done / Math.max(1, d.total)) * 100)}% ${d.repo.split("/")[1]}` : `⇣ ${dl} queued`;
+    dp.textContent = d ? `⇣ ${Math.round((d.done / Math.max(1, d.total)) * 100)}% ${d.repo.split("/")[1]}${d.phase === "verifying" ? " · checking" : d.speed ? ` · ${human(d.speed)}/s` : ""}` : `⇣ ${dl} queued`;
     dp.onclick = () => openOverlay("downloads");
   }
   const up = st?.update || {};
@@ -1121,10 +1121,19 @@ async function ovDownloads() {
     body().innerHTML = d.downloads.length ? `<div class="rows">` + d.downloads.map((j) => {
       const pct = j.total ? (j.done / j.total) * 100 : 0;
       const n = 30, f = Math.round((pct / 100) * n);
+      const run = j.state === "downloading";
+      const files = j.file_count > 1 ? `file ${j.file_index || 1} of ${j.file_count}` : "";
+      let live = "";
+      if (run && j.phase === "verifying") live = ` · <span class="dimtxt">checking ${files || "the file"} ${Math.round((j.verify || 0) * 100)}%</span>`;
+      else if (run && j.phase === "downloading") live = ` · <span class="nw">${human(j.speed)}/s</span> · <span class="nw">${j.connections} connection${j.connections === 1 ? "" : "s"}</span>${j.eta != null ? ` · <span class="nw">${dur(j.eta)} left</span>` : ""}`;
+      else if (run) live = ` · <span class="dimtxt">${esc(j.phase || "starting")}…</span>`;
+      const where = run && files ? `${files} · ` : "";
+      const fname = (j.current || "").split("/").pop();
       return `<div class="row" style="grid-template-columns: 1fr 250px">
         <div><div class="name">${esc(j.repo)} <span class="lbl">${esc(j.label)}</span></div>
-        <div><span class="gold tbar">[${"█".repeat(f)}${"░".repeat(n - f)}]</span> ${pct.toFixed(1)}% · ${human(j.done)} / ${human(j.total)}${j.state === "downloading" && j.speed ? ` · ${human(j.speed)}/s · eta ${dur(j.eta)}` : ""} · <span class="${j.state === "error" ? "errtxt" : j.state === "done" ? "oktxt" : "dimtxt"}">${esc(j.state)}</span></div>
-        ${j.error ? `<div class="errtxt">${esc(j.error)}</div>` : ""}<div class="sub">${esc(j.current || "")}</div></div>
+        <div><span class="gold tbar">[${"█".repeat(f)}${"░".repeat(n - f)}]</span> ${pct.toFixed(1)}%</div>
+        <div>${human(j.done)} / ${human(j.total)}${live}${run ? "" : ` · <span class="${j.state === "error" ? "errtxt" : j.state === "done" ? "oktxt" : "dimtxt"}">${esc(j.state)}</span>`}</div>
+        ${j.error ? `<div class="errtxt">${esc(j.error)}</div>` : ""}<div class="sub">${esc(where + fname)}</div></div>
         <div class="acts">${j.state === "downloading" || j.state === "queued" ? `<button class="btn sec2" data-a="pause" data-id="${j.id}">Pause</button>` : ""}
         ${j.state === "paused" || j.state === "error" ? `<button class="btn" data-a="resume" data-id="${j.id}">Resume</button>` : ""}
         ${j.state === "done" ? `<button class="btn" data-loadrepo="${esc(j.repo)}">Load</button>` : ""}
@@ -1234,6 +1243,7 @@ async function ovSettings(opts = {}) {
     ${f("moe_cache", "MoE expert cache in VRAM", sel("moe_cache", ["auto", "on", "off"]))}
     ${f("self_repair", "Fix load problems automatically", chk("self_repair"))}
     ${f("resume_downloads", "Resume downloads when Talos starts", chk("resume_downloads"))}
+    ${f("download_connections", "Connections per download", txt("download_connections", "80px"), "1–16. 8 is fastest on Hugging Face; fewer leaves more of a slow line for everything else")}
     <div class="h">vLLM</div>
     ${f("vllm_launcher", "Launcher", sel("vllm_launcher", ["auto", "native", "wsl", "docker", "external"]))}
     ${f("vllm_url", "External vLLM URL", txt("vllm_url"), "e.g. http://gpu-server:8000 (Talos proxies it)")}
@@ -1266,7 +1276,8 @@ async function ovSettings(opts = {}) {
       else if (k === "update_channel_pick") continue;
       else out[k] = el.value;
     }
-    for (const k of ["users", "ctx", "threads", "port", "max_retries"]) out[k] = parseInt(out[k], 10) || 0;
+    for (const k of ["users", "ctx", "threads", "port", "max_retries", "download_connections"]) out[k] = parseInt(out[k], 10) || 0;
+    out.download_connections = Math.min(16, Math.max(1, out.download_connections || 8));
     out.users = Math.max(1, out.users); out.ctx = Math.max(512, out.ctx || 16384); out.port = out.port || 8420;
     for (const k of ["gpu_reserve_gb", "ram_reserve_gb", "vllm_gpu_util"]) out[k] = parseFloat(out[k]) || 0;
     out.temperature = out.temperature === "" ? null : parseFloat(out.temperature);

@@ -364,3 +364,6 @@ body.dropping::after {
   .row.mrow .name::after { content: attr(data-meta); color: var(--dim); font-weight: 400; font-size: 12px; margin-left: 6px; }
   .row.mrow .acts { max-width: 200px; }
 }
+
+/* keep a number and its unit together when a line wraps */
+.nw { white-space: nowrap; }

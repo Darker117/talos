@@ -46,6 +46,7 @@ DEFAULTS: dict[str, Any] = {
     "max_retries": 3,            # automatic re-plans after an out-of-memory start
     "moe_cache": "auto",         # auto | on | off: llama.cpp VRAM cache of hot experts (Strata host tier)
     "resume_downloads": True,    # carry on interrupted downloads when Talos starts
+    "download_connections": 8,   # parallel connections per download (1-16); 8 is fastest on HF's CDN
     "self_repair": True,         # read the log after a failed load, fix what it says and retry
     # serving
     "engine": "llamacpp",        # llamacpp (tiered, any hardware) | vllm (multi-user, GPU servers)

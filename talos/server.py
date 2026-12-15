@@ -495,6 +495,11 @@ def api_settings_set(h, q, body):
             changes["github_token"] = gt
     if "update_channel" in changes and changes["update_channel"] not in ("", "main", "dev"):
         changes.pop("update_channel")
+    if "download_connections" in changes:
+        try:
+            changes["download_connections"] = max(1, min(16, int(changes["download_connections"])))
+        except (TypeError, ValueError):
+            changes.pop("download_connections")
     if changes.get("models_dir"):
         Path(changes["models_dir"]).mkdir(parents=True, exist_ok=True)
     config.update(changes)

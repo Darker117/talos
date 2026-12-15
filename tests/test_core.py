@@ -588,3 +588,243 @@ class FinderTests(unittest.TestCase):
         self.assertEqual((s["quant"], s["params"], s["active_params"]), ("Q8_0", 16 + 128, 32))  # embeddings are lookups
         self.assertEqual(s["bpw"], 32.0)
         self.assertEqual(s["mix"][0]["type"], "F32")
+
+
+class _FakeHub:
+    """A tiny stand-in for Hugging Face: /resolve/<name> redirects to an expiring /cdn/<name> link that
+    serves byte ranges over kept-alive connections, with switches for slow, stalling and refusing."""
+
+    def __init__(self, files: dict[str, bytes]):
+        import http.server
+        import threading
+        import urllib.parse
+        hub_ = self
+        self.files, self.lock = files, threading.Lock()
+        self.resolves = self.requests = self.served = self.conns = 0
+        self.link_life = 3600
+        self.rate = 0              # bytes/s per connection (0 = unthrottled)
+        self.slow_conns: set[int] = set()   # connection numbers that crawl at 64 KB/s
+        self.stall_at: int | None = None    # the first answer starting past this offset stalls half-way
+        self.stalled = False
+        self.missing: set[str] = set()
+        self.asked: list[tuple[str, int, int]] = []   # (file, start, end) of every range requested
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def setup(self):
+                super().setup()
+                with hub_.lock:
+                    hub_.conns += 1
+                    self.n = hub_.conns
+
+            def do_GET(self):
+                u = urllib.parse.urlsplit(self.path)
+                if u.path.startswith("/resolve/"):
+                    name = u.path[len("/resolve/"):]
+                    with hub_.lock:
+                        hub_.resolves += 1
+                    if name in hub_.missing:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(302)
+                    self.send_header("Location", f"/cdn/{name}?Expires={int(time.time() + hub_.link_life)}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                name = u.path[len("/cdn/"):]
+                exp = int(urllib.parse.parse_qs(u.query)["Expires"][0])
+                if exp < time.time():
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = hub_.files[name]
+                a, b = (int(x) for x in self.headers["Range"].split("=")[1].split("-"))
+                body = data[a:b + 1]
+                with hub_.lock:
+                    hub_.requests += 1
+                    hub_.asked.append((name, a, a + len(body)))
+                    stall = hub_.stall_at is not None and a > hub_.stall_at and not hub_.stalled
+                    hub_.stalled = hub_.stalled or stall
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{a + len(body) - 1}/{len(data)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                rate = 64 * 1024 if self.n in hub_.slow_conns else hub_.rate
+                step = 16 * 1024
+                try:
+                    for i in range(0, len(body), step):
+                        if stall and i >= len(body) // 2:
+                            time.sleep(8)  # hold the connection open and send nothing
+                            return
+                        self.wfile.write(body[i:i + step])
+                        with hub_.lock:
+                            hub_.served += len(body[i:i + step])
+                        if rate:
+                            time.sleep(step / rate)
+                except OSError:
+                    pass
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.srv.handle_error = lambda *a: None  # the client hanging up mid-answer is part of the tests
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class DownloadEngineTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import random
+        from talos import config, downloads
+        self.d, self.config, self.sha = downloads, config, lambda b: hashlib.sha256(b).hexdigest()
+        self.saved = {k: getattr(downloads, k) for k in
+                      ("PIECE", "MIN_SPLIT", "READ", "READ_TIMEOUT", "STALL", "LINK_MARGIN", "SLOW_AFTER")}
+        downloads.PIECE, downloads.MIN_SPLIT, downloads.READ = 1 * MB, 64 * 1024, 64 * 1024
+        downloads.READ_TIMEOUT, downloads.STALL, downloads.LINK_MARGIN, downloads.SLOW_AFTER = 1.5, 5.0, 0.0, 1.5
+        self.old_conns = config.get("download_connections")
+        config.update({"download_connections": 4})
+        rnd = random.Random(7)
+        self.data = {"m-00001-of-00002.gguf": rnd.randbytes(9 * MB + 123), "m-00002-of-00002.gguf": rnd.randbytes(5 * MB + 7),
+                     "mmproj-F16.gguf": rnd.randbytes(1500), "empty.txt": b""}
+        self.hub = _FakeHub(self.data)
+        self.old_resolve = downloads.hub.resolve_url
+        downloads.hub.resolve_url = lambda repo, path, revision="main": f"{self.hub.base}/resolve/{path}"
+        self.base = Path(tempfile.mkdtemp(prefix="talos-dl-"))
+
+    def tearDown(self):
+        import shutil
+        for k, v in self.saved.items():
+            setattr(self.d, k, v)
+        self.d.hub.resolve_url = self.old_resolve
+        self.config.update({"download_connections": self.old_conns})
+        self.hub.close()
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def job(self, names=None, sha=True):
+        names = names or list(self.data)
+        files = [{"path": n, "size": len(self.data[n]), "sha256": self.sha(self.data[n]) if sha else None} for n in names]
+        return self.d.Job("org/repo", "Q4", files)
+
+    def check_done(self, names=None):
+        for n in names or self.data:
+            self.assertEqual((self.base / n).read_bytes(), self.data[n], n)
+            self.assertFalse((self.base / (n + ".part")).exists())
+            self.assertFalse((self.base / (n + ".part.json")).exists())
+
+    def test_ranges(self):
+        d = self.d
+        self.assertEqual(d._merge([[5, 9], [0, 3], [3, 4], [8, 12], [20, 20]]), [[0, 4], [5, 12]])
+        self.assertEqual(d._gaps([[0, 4], [5, 12]], 15), [[4, 5], [12, 15]])
+        self.assertEqual(d._prefix([[0, 4], [5, 12]]), 4)
+        self.assertEqual(d._prefix([[1, 4]]), 0)
+        v1 = {"size": 100, "segments": [[0, 50, 20], [50, 100, 0]]}
+        self.assertEqual(d._state_ranges(v1, 100), [[0, 20]])
+        self.assertEqual(d._state_ranges({"v": 2, "size": 100, "have": [[10, 30], [0, 10]]}, 100), [[0, 30]])
+        self.assertEqual(d._state_ranges(v1, 99), [])  # a different file now: start over
+
+    def test_downloads_every_file_and_checks_it(self):
+        j = self.job()
+        self.d._Transfer(j, self.base).run()
+        self.check_done()
+        self.assertEqual(self.hub.resolves, 3)  # one link per file with bytes in it, not one per piece
+        self.assertLess(self.hub.conns, 12)     # kept-alive connections, not one per piece
+        self.assertLess(self.hub.served, sum(len(b) for b in self.data.values()) + 2 * MB)
+
+    def test_resumes_an_old_style_download(self):
+        n = "m-00001-of-00002.gguf"
+        data, size = self.data[n], len(self.data[n])
+        part = bytearray(size)
+        part[0:2 * MB] = data[0:2 * MB]
+        part[5 * MB:6 * MB] = data[5 * MB:6 * MB]
+        (self.base / (n + ".part")).write_bytes(bytes(part))
+        (self.base / (n + ".part.json")).write_text(json.dumps(
+            {"size": size, "segments": [[0, 5 * MB, 2 * MB], [5 * MB, size, 1 * MB]]}), encoding="utf-8")
+        self.d._Transfer(self.job([n]), self.base).run()
+        self.check_done([n])
+        for _, a, b in self.hub.asked:  # nothing already on disk was asked for again
+            self.assertFalse(a < 2 * MB or (a < 6 * MB and b > 5 * MB), (a, b))
+
+    def test_pause_keeps_progress_in_a_sparse_file(self):
+        import threading
+        self.hub.rate = 1 * MB
+        n = "m-00001-of-00002.gguf"
+        j = self.job([n])
+        t = threading.Thread(target=self.d._Transfer(j, self.base).run)
+        t.start()
+        time.sleep(1.6)
+        self.assertEqual(j.phase, "downloading")
+        self.assertGreater(j.speed, 0.5 * MB)
+        self.assertGreater(j.conns, 0)
+        if os.name == "nt":
+            self.assertTrue(os.stat(self.base / (n + ".part")).st_file_attributes & 0x200, "part file is not sparse")
+        j.stop.set()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        st = json.loads((self.base / (n + ".part.json")).read_text(encoding="utf-8"))
+        kept = sum(b - a for a, b in st["have"])
+        self.assertGreater(kept, 1 * MB)
+        self.hub.asked.clear()
+        self.hub.rate = 0
+        j.stop.clear()
+        self.d._Transfer(j, self.base).run()
+        self.check_done([n])
+        for _, a, b in self.hub.asked:  # the resumed run only asked for what was missing
+            for ka, kb in st["have"]:
+                self.assertFalse(a < kb and b > ka, ((a, b), (ka, kb)))
+
+    def test_a_stalled_connection_is_replaced(self):
+        self.hub.stall_at = 3 * MB
+        n = "m-00001-of-00002.gguf"
+        t0 = time.time()
+        self.d._Transfer(self.job([n]), self.base).run()
+        self.check_done([n])
+        self.assertTrue(self.hub.stalled)
+        self.assertLess(time.time() - t0, 7)
+
+    def test_a_slow_connection_does_not_hold_up_the_end(self):
+        self.hub.rate = 2 * MB
+        self.hub.slow_conns = {1}  # the first connection crawls at 64 KB/s
+        n = "m-00001-of-00002.gguf"
+        t0 = time.time()
+        self.d._Transfer(self.job([n]), self.base).run()
+        self.check_done([n])
+        # a 1 MiB piece on the slow connection alone would take 16 s
+        self.assertLess(time.time() - t0, 8)
+
+    def test_expired_links_are_renewed(self):
+        self.hub.rate = 2 * MB
+        self.hub.link_life = 1
+        n = "m-00001-of-00002.gguf"
+        self.d._Transfer(self.job([n]), self.base).run()
+        self.check_done([n])
+        self.assertGreater(self.hub.resolves, 1)
+
+    def test_a_checksum_mismatch_removes_the_file(self):
+        n = "m-00002-of-00002.gguf"
+        j = self.job([n])
+        j.files[0]["sha256"] = "0" * 64
+        with self.assertRaises(IOError):
+            self.d._Transfer(j, self.base).run()
+        self.assertFalse((self.base / n).exists())
+        self.assertFalse((self.base / (n + ".part")).exists())
+
+    def test_a_missing_file_stops_at_once(self):
+        import urllib.error
+        n = "m-00002-of-00002.gguf"
+        self.hub.missing.add(n)
+        t0 = time.time()
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.d._Transfer(self.job([n]), self.base).run()
+        self.assertEqual(cm.exception.code, 404)
+        self.assertLess(time.time() - t0, 3)
