@@ -46,9 +46,11 @@ if ($Channel -eq "dev") {
     $ver = $base
 }
 $tag = "v$ver"
+$ErrorActionPreference = "Continue"   # gh prints "release not found" on stderr: not an error here
 gh release view $tag --repo $repo *> $null
-if ($LASTEXITCODE -eq 0) { throw "$tag is already released in $repo: bump __version__ in talos\__init__.py" }
-$global:LASTEXITCODE = 0
+$exists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = "Stop"
+if ($exists) { throw "$tag is already released in $repo: bump __version__ in talos\__init__.py" }
 
 $sha = (git rev-parse HEAD).Trim()
 & (Join-Path $Root "build.ps1") -Channel $Channel -Build $build -Commit $sha
