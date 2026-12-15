@@ -50,7 +50,7 @@ $ErrorActionPreference = "Continue"   # gh prints "release not found" on stderr:
 gh release view $tag --repo $repo *> $null
 $exists = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = "Stop"
-if ($exists) { throw "$tag is already released in $repo: bump __version__ in talos\__init__.py" }
+if ($exists) { throw "$tag is already released in ${repo}: bump __version__ in talos\__init__.py" }
 
 $sha = (git rev-parse HEAD).Trim()
 & (Join-Path $Root "build.ps1") -Channel $Channel -Build $build -Commit $sha
