@@ -53,7 +53,8 @@ $vi = Get-Content packaging\version_info.txt -Raw
 $vi = $vi -replace 'filevers=\([^)]*\)', "filevers=($tuple)" -replace 'prodvers=\([^)]*\)', "prodvers=($tuple)"
 $vi = $vi -replace "StringStruct\('FileVersion', '[^']*'\)", "StringStruct('FileVersion', '$version')"
 $vi = $vi -replace "StringStruct\('ProductVersion', '[^']*'\)", "StringStruct('ProductVersion', '$version')"
-Set-Content packaging\version_info.txt $vi -Encoding utf8 -NoNewline
+New-Item -ItemType Directory -Force build | Out-Null
+Set-Content build\version_info.txt $vi -Encoding utf8 -NoNewline   # the spec prefers this stamped copy
 
 # ---------------------------------------------------------------- assets
 Step "Rendering icon and installer art"
@@ -73,8 +74,12 @@ if (-not $NoBackend) {
 
 # ---------------------------------------------------------------- executables
 Step "Building Talos.exe and talos-cli.exe"
-& $py -m PyInstaller packaging\talos.spec --noconfirm --clean --distpath dist --workpath build\pyinstaller
-if ($LASTEXITCODE) { throw "PyInstaller failed" }
+try {
+    & $py -m PyInstaller packaging\talos.spec --noconfirm --clean --distpath dist --workpath build\pyinstaller
+    if ($LASTEXITCODE) { throw "PyInstaller failed" }
+} finally {
+    Remove-Item (Join-Path $Root "talos\_build.json") -ErrorAction SilentlyContinue  # bundled now; source runs stay "source"
+}
 & (Join-Path $Root "dist\Talos\talos-cli.exe") --version
 if ($LASTEXITCODE) { throw "talos-cli.exe does not start" }
 

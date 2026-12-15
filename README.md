@@ -118,6 +118,8 @@ The source lives in the private Darker117/talos-dev repo with `main` and `dev` b
 
 Windows build minutes in a private repo count double against the GitHub Actions allowance (a dev build takes about 10).
 
+Without Actions (or to ship by hand), `.\tools\release.ps1 -Channel dev` or `-Channel main` does the same from your PC: it pushes the branch, builds the installer and publishes the release with the GitHub CLI.
+
 ## Build from source
 
 ```powershell

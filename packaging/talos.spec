@@ -6,7 +6,9 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH).parent
 ICON = str(ROOT / "assets" / "talos.ico")
-VERSION = str(ROOT / "packaging" / "version_info.txt")
+VERSION = str(ROOT / "build" / "version_info.txt")  # build.ps1 stamps this copy of packaging/version_info.txt
+if not Path(VERSION).exists():
+    VERSION = str(ROOT / "packaging" / "version_info.txt")
 datas = [(str(ROOT / "talos" / "web"), "talos/web")]
 if (ROOT / "talos" / "_build.json").exists():  # version, channel and commit, written by build.ps1
     datas.append((str(ROOT / "talos" / "_build.json"), "talos"))

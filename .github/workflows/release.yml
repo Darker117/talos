@@ -3,6 +3,8 @@
 #   push to main in Darker117/talos      (public)  -> release    v<version>         (main channel)
 #   push to dev  in Darker117/talos-dev  (private) -> prerelease v<version>-dev.<n> (dev channel)
 #
+# tools/release.ps1 does the same from a PC (for when Actions can't run).
+#
 # The same file lives in both repos; the job only runs in those two combinations.
 # A main release is made once per version: bump talos/__init__.py __version__ to ship a new one.
 name: release
@@ -41,7 +43,15 @@ jobs:
         shell: pwsh
         run: |
           $base = (python -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('talos/__init__.py').read()).group(1))").Trim()
-          if ("${{ github.ref_name }}" -eq "main") { $ch = "main"; $ver = $base } else { $ch = "dev"; $ver = "$base-dev.${{ github.run_number }}" }
+          $n = 0
+          if ("${{ github.ref_name }}" -eq "main") { $ch = "main"; $ver = $base } else {
+            # one past the newest dev build, whoever built it (CI or tools/release.ps1)
+            foreach ($t in (gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq '.[].tagName')) {
+              if ($t -match '-dev\.(\d+)$') { $n = [Math]::Max($n, [int]$Matches[1]) }
+            }
+            $n = $n + 1
+            $ch = "dev"; $ver = "$base-dev.$n"
+          }
           $tag = "v$ver"
           $skip = "false"
           if ($ch -eq "main") {
@@ -53,6 +63,7 @@ jobs:
           "version=$ver" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "skip=$skip" >> $env:GITHUB_OUTPUT
+          "build=$n" >> $env:GITHUB_OUTPUT
 
       - name: Python environment and tests
         if: steps.v.outputs.skip != 'true'
@@ -71,7 +82,7 @@ jobs:
       - name: Build the installer
         if: steps.v.outputs.skip != 'true'
         shell: pwsh
-        run: ./build.ps1 -Channel ${{ steps.v.outputs.channel }} -Build ${{ github.run_number }} -Commit ${{ github.sha }}
+        run: ./build.ps1 -Channel ${{ steps.v.outputs.channel }} -Build ${{ steps.v.outputs.build }} -Commit ${{ github.sha }}
 
       - name: Publish
         if: steps.v.outputs.skip != 'true'
