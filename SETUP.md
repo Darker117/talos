@@ -75,6 +75,8 @@ A card shows each loading step with a progress bar:
 ⚕ Fixed: …           a line like this means Talos hit a problem and fixed it
 ```
 
+To choose the settings yourself, like in LM Studio, click **⚙ Settings** next to the model (F2). Every option is there: context length, GPU layers, experts on the CPU, KV cache types, flash attention, batch sizes, mmap, number of experts, RoPE, seed and more. Leave a field empty and Talos picks it. The speed estimate updates as you change things. Keep **remember for this model** ticked and Talos uses those settings every time it loads that model.
+
 ## 5. Chat
 
 Type a message and press **Enter**. **Shift+Enter** starts a new line, **Esc** stops the answer. Type `/` to see every command, or `/help` for the list.
@@ -115,6 +117,8 @@ http://127.0.0.1:1234/v1
 ```
 
 If LM Studio is already using port 1234, Talos uses 1235 and tells you. Models load by themselves when an app asks for one.
+
+When an app connects, Talos shows a line like **⇄ Open WebUI connected from this PC**. F8 lists the connected apps and a log of their requests: which model, whether it worked, how many tokens and how fast. The log never contains what was asked or answered.
 
 ## The terminal version
 

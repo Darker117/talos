@@ -47,7 +47,8 @@ DEFAULTS: dict[str, Any] = {
     "moe_cache": "auto",         # auto | on | off: llama.cpp VRAM cache of hot experts (Strata host tier)
     "resume_downloads": True,    # carry on interrupted downloads when Talos starts
     "download_connections": 8,   # parallel connections per download (1-16); 8 is fastest on HF's CDN
-    "self_repair": True,         # read the log after a failed load, fix what it says and retry
+    "self_repair": True,
+    "model_settings": {},        # per-model load settings chosen in the window (LM Studio style), by model id         # read the log after a failed load, fix what it says and retry
     # serving
     "engine": "llamacpp",        # llamacpp (tiered, any hardware) | vllm (multi-user, GPU servers)
     "users": 1,                  # concurrent requests to serve (llama.cpp slots / vLLM max-num-seqs)

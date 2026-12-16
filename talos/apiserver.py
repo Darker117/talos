@@ -8,12 +8,11 @@ management API, so it can be shared on the local network without handing out con
   * optional CORS, for browser and Electron apps (Obsidian, web UIs)
   * just-in-time loading: a request that names an installed model loads it, and an idle
     JIT-loaded model is unloaded after a while
-  * a request log for the UI
+  * a log of connected apps and their requests for the UI (apilog: never the prompts)
 """
 
 from __future__ import annotations
 
-import collections
 import json
 import os
 import secrets
@@ -23,13 +22,11 @@ import time
 import urllib.parse
 from typing import Any
 
-from . import config, models, runtime, server
+from . import apilog, config, models, runtime, server
 from .runtime import ENGINE
 
 SETTINGS = ("server_autostart", "server_port", "server_lan", "server_auth", "server_key",
             "server_cors", "server_jit", "server_idle_ttl")
-LOG: collections.deque[dict[str, Any]] = collections.deque(maxlen=300)
-TOTALS = {"requests": 0, "tokens": 0}
 JIT_WAIT_S = 3600            # a 700B model streamed from an SSD can take a while to start
 
 _lock = threading.RLock()
@@ -144,12 +141,7 @@ def ensure_model(name: str | None) -> tuple[int, str] | None:
 class ApiHandler(server.Handler):
     server_version = "Talos-API"
 
-    # every response goes through end_headers: add CORS there, and note the status for the log
-    def send_response(self, code, message=None):
-        if getattr(self, "_log", None) is not None:
-            self._log["status"] = code
-        super().send_response(code, message)
-
+    # every response goes through end_headers: add CORS there (the base class notes the status for the log)
     def end_headers(self):
         if config.get("server_cors") and self.headers.get("Origin"):
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -186,8 +178,8 @@ class ApiHandler(server.Handler):
         url = urllib.parse.urlsplit(self.path)
         path = url.path.rstrip("/") or "/"
         t0 = time.time()
-        self._log = {"t": t0, "client": self.client_address[0], "method": method, "path": path,
-                     "model": None, "status": None, "ms": None, "tokens": None, "tok_s": None, "stream": False}
+        self._t_first = None
+        self._log = apilog.begin(self, f"local server :{self.server.server_address[1]}")
         try:
             bad = self._deny()
             if bad:
@@ -207,45 +199,28 @@ class ApiHandler(server.Handler):
                     try:
                         req = json.loads(body)
                         name = req.get("model") if isinstance(req, dict) else None
-                        self._log["stream"] = bool(isinstance(req, dict) and req.get("stream"))
+                        apilog.note_body(self._log, req)
                     except ValueError:
                         return self._send(400, {"error": {"message": "request body is not valid JSON"}})
-                self._log["model"] = name
                 fail = ensure_model(name)
                 if fail:
                     return self._send(fail[0], {"error": {"message": fail[1], "type": "model_unavailable"}})
-                if not self._log["model"] and isinstance(ENGINE.model, dict):
+                if self._log is not None and not self._log["model"] and isinstance(ENGINE.model, dict):
                     self._log["model"] = _api_id(ENGINE.model)
                 return self._proxy(method, path + (("?" + url.query) if url.query else ""), body)
             self._send(404, {"error": {"message": f"unknown endpoint {method} {path}. Talos serves the OpenAI API under /v1"}})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self._log["status"] = self._log["status"] or 499
+            if self._log is not None:
+                self._log["status"] = self._log["status"] or 499
+                self._log["error"] = self._log["error"] or "the app closed the connection"
         except Exception as e:  # never take the listener down
             try:
                 self._send(500, {"error": {"message": f"{type(e).__name__}: {e}"}})
             except Exception:
                 pass
         finally:
-            self._log["ms"] = round((time.time() - t0) * 1000)
-            LOG.append(self._log)
-            TOTALS["requests"] += 1
-            TOTALS["tokens"] += self._log.get("tokens") or 0
-
-    def _record(self, data: bytes) -> None:
-        super()._record(data)
-        try:
-            d = json.loads(data)
-        except ValueError:
-            return
-        u, t = d.get("usage") or {}, d.get("timings") or {}
-        if u.get("completion_tokens") is not None:
-            self._log["tokens"] = u["completion_tokens"]
-        elif t.get("predicted_n"):
-            self._log["tokens"] = t["predicted_n"]
-        if t.get("predicted_per_second"):
-            self._log["tok_s"] = round(t["predicted_per_second"], 1)
-        elif self._log.get("tokens") and ENGINE.kind == "vllm" and ENGINE.stats.get("tok_s"):
-            self._log["tok_s"] = ENGINE.stats["tok_s"]
+            apilog.end(self._log, t0, self._t_first)
+            self._log = None
 
 
 # =========================================================================== lifecycle
@@ -350,7 +325,8 @@ def status(n: int = 100) -> dict[str, Any]:
         "url": f"http://127.0.0.1:{port}/v1",
         "lan": bool(lan), "lan_urls": [f"http://{ip}:{port}/v1" for ip in lan_addresses()] if lan else [],
         "settings": {k: config.get(k) for k in SETTINGS},
-        "requests": list(LOG)[-n:][::-1], "totals": dict(TOTALS),
+        "requests": apilog.requests(n), "totals": dict(apilog.TOTALS), "clients": apilog.clients(),
+        "log_file": apilog.log_file(),
         "models": [{k: v for k, v in m.items() if k != "path"} for m in available()],
         "jit_loaded": bool(_jit["path"] and _jit["path"] == _loaded_path()),
     })

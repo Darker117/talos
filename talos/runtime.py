@@ -17,8 +17,36 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import backend, config, gguf, hardware, models, paths, planner, vllm_engine
+from . import backend, config, gguf, hardware, models, paths, planner, vllm_engine, loadopts
 from .hardware import GB
+
+# Engine log lines that would hold what people typed or got back: request and response bodies, formatted
+# prompts and token text, which llama.cpp prints at debug level and older vLLM at info level. Talos's logs
+# keep how a request ran, never what it said.
+PRIVATE_LINE = re.compile(r"request:\s+[\[{]|response:\s*[\[{]|formatted_chat|formatted prompt|prompt token\s+\d+\s*:|"
+                          r"next token\s*:|\bprompt:\s*['\"]|prompt_token_ids|\"messages\"\s*:|\"prompt\"\s*:|"
+                          r"\"content\"\s*:|\"input\"\s*:", re.I)
+LOG_RECORD = re.compile(r"^(\d+\.\d+\.\d+\.\d+ [A-Z] |\(\w+ pid=|(INFO|WARNING|ERROR|DEBUG)\b|\$ |\[\w)")
+
+
+class LogPrivacy:
+    """Filters an engine's output so no prompt or answer reaches Talos's logs (in memory or on disk)."""
+
+    def __init__(self) -> None:
+        self.hiding = 0
+
+    def filter(self, line: str) -> str | None:
+        """The line to keep, a short note in place of a private one, or None to drop it."""
+        if self.hiding and not LOG_RECORD.match(line) and self.hiding < 20000:
+            self.hiding += 1
+            return None                  # the rest of a multi-line prompt
+        self.hiding = 0
+        if PRIVATE_LINE.search(line):
+            self.hiding = 1
+            m = LOG_RECORD.match(line)
+            return ((m.group(0).rstrip() + " ") if m else "") + "[a line with request or response text was left out of Talos's log]"
+        return line
+
 
 OOM = re.compile(r"out of memory|failed to allocate|ErrorOutOfDeviceMemory|cudaMalloc failed|"
                  r"unable to allocate|bad_alloc|not enough memory|failed to load model|vk::.*OutOfDeviceMemory",
@@ -221,7 +249,8 @@ VISION_BUFFER = 1 * GB  # image encoder compute buffers on top of the projector 
 def vision_projector(model: dict[str, Any], overrides: dict[str, Any] | None = None) -> str | None:
     """The mmproj file to load with this model, or None (setting off, none found, or turned off by a repair)."""
     mm = model.get("mmproj")
-    if not mm or not config.get("vision") or (overrides or {}).get("vision") is False:
+    want = (overrides or {}).get("vision")
+    if not mm or not (config.get("vision") if want is None else want):
         return None
     return mm if Path(mm).exists() else None
 
@@ -263,6 +292,19 @@ def plan_options(overrides: dict[str, Any] | None = None, model_path: str | None
         moe_cache=str(o.get("moe_cache") or cfg.get("moe_cache") or "auto"),
         load_mode=str(o.get("load_mode") or ""),
     )
+    # LM Studio-style settings (from the model's saved settings or this one load)
+    for key, cast in (("gpu_layers", int), ("cpu_moe_layers", int), ("batch", int), ("ubatch", int),
+                      ("threads_batch", int), ("experts_used", int), ("seed", int), ("main_gpu", int),
+                      ("rope_freq_base", float), ("rope_freq_scale", float)):
+        if o.get(key) is not None:
+            setattr(opts, key, cast(o[key]))
+    for key in ("kv_type_v", "flash_attn", "rope_scaling", "kv_unified", "split_mode", "mmap", "reasoning"):
+        if o.get(key):
+            setattr(opts, key, str(o[key]))
+    if o.get("kv_offload") is not None:
+        opts.kv_offload = bool(o["kv_offload"])
+    if o.get("swa_full") is not None:
+        opts.swa_full = bool(o["swa_full"])
     b = backend.active()
     if b:
         try:
@@ -405,7 +447,7 @@ class Engine:
             opts.gpu_reserve_gb += (Path(mm).stat().st_size + VISION_BUFFER) / GB
         return planner.plan(mi, hw, opts, model_id=model["id"]), mi
 
-    def load(self, model_id: str, overrides: dict[str, Any] | None = None) -> None:
+    def load(self, model_id: str, overrides: dict[str, Any] | None = None, use_saved: bool = True) -> None:
         model = models.find(model_id)
         if not model:
             raise ValueError(f"model {model_id!r} is not installed")
@@ -415,6 +457,8 @@ class Engine:
         if not b:
             raise RuntimeError("no llama.cpp backend installed; open Settings > Backend to install one")
         self.unload()
+        # the model's saved settings, then this load's (the settings form sends the whole set itself)
+        overrides = loadopts.merged(model["id"] if use_saved else "", overrides)
         with self.lock:
             self._gen += 1
             gen = self._gen
@@ -526,8 +570,11 @@ class Engine:
             self.proc = proc
 
         def reader() -> None:
+            priv = LogPrivacy()
             for line in proc.stdout:  # type: ignore[union-attr]
-                line = line.rstrip()
+                line = priv.filter(line.rstrip())
+                if line is None:
+                    continue
                 self.logs.append(line)
                 low = line.lower()
                 if "loading weights" in low or "loading model" in low:
@@ -609,7 +656,8 @@ class Engine:
                 self._step("plan", "error", str(e))
                 return self._fail(gen, f"could not read the model: {e}")
             drafter_arch = None
-            drafter = model.get("drafter") if config.get("speculative") else None
+            spec = overrides.get("speculative")
+            drafter = model.get("drafter") if (config.get("speculative") if spec is None else spec) else None
             if drafter:
                 try:
                     drafter_arch = gguf.read_local(drafter).arch
@@ -715,6 +763,20 @@ class Engine:
         if kind == "oom":
             if ooms >= 3:
                 return None
+            n_layer = len(self.plan.layer_core_gpu) if self.plan and self.plan.layer_core_gpu else 0
+            gl, cm = int(overrides.get("gpu_layers", -1)), int(overrides.get("cpu_moe_layers", -1))
+            if gl > 0 or cm >= 0:
+                # the user placed the layers: move them, rather than a budget the manual layout ignores
+                parts = []
+                if gl > 0:
+                    overrides["gpu_layers"] = max(0, gl - max(1, gl // 4))
+                    parts.append(f"GPU layers {gl} -> {overrides['gpu_layers']}")
+                if cm >= 0 and n_layer and cm < n_layer:
+                    overrides["cpu_moe_layers"] = min(n_layer, cm + max(1, n_layer // 5))
+                    parts.append(f"expert layers on the CPU {cm} -> {overrides['cpu_moe_layers']}")
+                if parts:
+                    return ("out of memory with your GPU offload settings, so for this load: " + ", ".join(parts)
+                            + " (your saved settings are unchanged)"), exe, 1.0
             if ooms == 0:
                 return "out of memory: re-planned with 80% of the GPU budget", exe, 0.8
             ctx = int(overrides.get("ctx") or config.get("ctx") or 16384)
@@ -821,8 +883,11 @@ class Engine:
         self._upload_at = 0.0
 
         def reader() -> None:
+            priv = LogPrivacy()
             for line in proc.stdout:  # type: ignore[union-attr]
-                line = line.rstrip()
+                line = priv.filter(line.rstrip())
+                if line is None:
+                    continue
                 self.logs.append(line)
                 log_file.write(line + "\n")
                 if OOM.search(line):

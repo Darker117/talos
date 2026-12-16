@@ -28,7 +28,7 @@ const COMMANDS = [
   ["/help", "show commands"], ["/get", "<link, name or .gguf path> get a model in one step"], ["/open", "open a .gguf file on this PC (file picker)"], ["/info", "[model] what's inside a GGUF: architecture, experts, quant mix"], ["/rescan", "look again for GGUFs from LM Studio, Ollama, Downloads…"], ["/image", "attach an image for a vision model (or paste / drop one)"], ["/update", "[now|main|dev] check for a new Talos, install it, or switch channel"], ["/doctor", "check everything and fix what Talos can"], ["/guide", "the 4-step setup guide"], ["/models", "installed, featured, discover, search"], ["/search", "<query> search Hugging Face"],
   ["/discover", "newest and trending MoE models"], ["/abliterated", "abliterated (uncensored) builds of the models"], ["/download", "<owner/repo> [quant] download a model"],
   ["/load", "<model> load a model (llama.cpp)"], ["/serve", "<owner/repo> serve with vLLM (multi-user)"],
-  ["/unload", "stop the loaded model"], ["/plan", "[model] show the memory plan"], ["/engine", "engine, plan and logs"],
+  ["/unload", "stop the loaded model"], ["/plan", "[model] load settings (every option, saved per model) and memory plan"], ["/engine", "engine, plan and logs"],
   ["/downloads", "download queue"], ["/server", "[start|stop] local API server for other apps (like LM Studio)"],
   ["/gpu", "GPU vendor check and backends"], ["/settings", "settings"], ["/token", "add a GitHub token for the dev channel"],
   ["/logs", "backend log"], ["/new", "new chat"], ["/history", "saved chats"], ["/title", "<text> rename chat"],
@@ -216,12 +216,16 @@ function renderStatus() {
   if (plan?.tiers) segs.push(`<span class="dim">VRAM</span> ${gb(plan.tiers.vram)} <span class="dim">RAM</span> ${gb(plan.tiers.ram)} <span class="dim">SSD</span> ${gb(plan.tiers.ssd + (plan.tiers.sparse || 0))}`);
   if (eng.warm?.active) segs.push(`<span class="dim">warming</span> ${Math.round((eng.warm.done / Math.max(1, eng.warm.total)) * 100)}%`);
   if (st?.api_server?.running) segs.push(`<span class="dim">api</span> :${st.api_server.port}${st.api_server.lan ? ' <span class="dim">lan</span>' : ""}`);
+  const ac = st?.api_clients;
+  if (ac?.apps) segs.push(`<span class="seg-apps" data-open="server" title="apps using Talos's API in the last 10 minutes: ${esc(ac.names.join(", "))} · F8 for the log"><span class="${ac.active ? "live-dot" : "dim"}">⇄</span> ${ac.apps} app${ac.apps > 1 ? "s" : ""}${ac.active ? ` <span class="acc">· ${ac.active} working</span>` : ""}</span>`);
   const be = eng.kind === "vllm" ? `vLLM·${eng.launcher || ""}` : st?.backend ? `llama.cpp·${st.backend.variant}` : "no backend";
   segs.push(`<span class="dim">${esc(be)}</span>`);
   if ((eng.plan?.users || 1) > 1) segs.push(`<span class="dim">${eng.plan.users} users</span>`);
   if (eng.loaded_at) segs.push(dur(Date.now() / 1000 - eng.loaded_at));
   const title = S.cur?.title;
   $("#statusbar").innerHTML = segs.map((s) => `<span class="seg">${s}</span>`).join("") + (title ? `<span class="badge">${esc(title.slice(0, 28))}</span>` : "");
+  const appsSeg = $("#statusbar .seg-apps");
+  if (appsSeg) appsSeg.onclick = () => openOverlay("server");
 
   const pill = $("#engine-pill");
   pill.className = "pill " + ({ ready: "ok", loading: "warn", error: "err" }[eng.state] || "");
@@ -269,7 +273,10 @@ async function poll() {
       S.seenEvents.add(key);
       // the load card already shows plan / repairs / ready / errors as steps
       if (carded && ["plan", "repair", "retry", "ready", "warm", "error"].includes(ev.kind)) continue;
-      if (Date.now() / 1000 - ev.t < 30) feed(ev.kind, ev.text);
+      if (Date.now() / 1000 - ev.t < 30) {
+        feed(ev.kind, ev.text);
+        if (ev.kind === "connect") toast("⇄ " + ev.text);
+      }
     }
     renderLoad(st.engine);
     if (prevState !== st.engine?.state || Date.now() - S.lastModelsAt > 15000) await refreshModels();
@@ -290,7 +297,7 @@ async function refreshModels() {
 // ------------------------------------------------------------------------------------------- transcript
 function scrollEnd() { const t = $("#term"); t.scrollTop = t.scrollHeight; }
 function feed(kind, text) {
-  const icons = { plan: "⛭", ready: "✓", error: "✗", retry: "↻", warn: "⚠", warm: "♨", dl: "⇣", info: "┊", fix: "⚕", repair: "⚕", ok: "✓" };
+  const icons = { plan: "⛭", ready: "✓", error: "✗", retry: "↻", warn: "⚠", warm: "♨", dl: "⇣", info: "┊", fix: "⚕", repair: "⚕", ok: "✓", connect: "⇄" };
   const d = document.createElement("div");
   d.className = "feed" + (kind === "error" ? " err" : kind === "ready" || kind === "ok" ? " ok" : kind === "fix" || kind === "repair" ? " fix" : "");
   d.innerHTML = `  ┊ <span class="ico">${icons[kind] || "•"}</span> ${esc(text)}`;
@@ -555,7 +562,7 @@ async function showInfo(id) {
       ${i.license ? row("license", esc(i.license)) : ""}${i.quantized_by ? row("quantized", esc(i.quantized_by)) : ""}
     </div>
     <div class="sec" style="margin-top:12px">Weight types</div><div class="tiers">${mix}</div>
-    <div class="toolbar" style="margin-top:14px"><button class="btn big" id="gi-load">Load</button><button class="btn sec2" id="gi-plan">Memory plan</button><button class="btn sec2" id="gi-reveal">Show in folder</button><button class="btn sec2" id="gi-back">Back</button></div>
+    <div class="toolbar" style="margin-top:14px"><button class="btn big" id="gi-load">Load</button><button class="btn sec2" id="gi-plan">⚙ Load settings</button><button class="btn sec2" id="gi-reveal">Show in folder</button><button class="btn sec2" id="gi-back">Back</button></div>
   </div>`;
   $("#gi-load").onclick = () => loadModel(m.id);
   $("#gi-plan").onclick = () => openOverlay("engine", { planFor: m.id });
@@ -684,7 +691,7 @@ async function generate() {
   if (S.settings?.temperature != null && S.settings.temperature !== "") body.temperature = Number(S.settings.temperature);
   let usage = null, timings = null;
   try {
-    const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: S.abort.signal });
+    const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json", "X-Talos-Client": "window" }, body: JSON.stringify(body), signal: S.abort.signal });
     if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error?.message || r.statusText); }
     const reader = r.body.getReader();
     const dec = new TextDecoder();
@@ -828,10 +835,10 @@ async function saveSetting(obj) {
   S.settings = await api("/api/settings", { method: "POST", body: obj });
 }
 
-async function loadModel(id, options) {
+async function loadModel(id, options, extra = {}) {
   if (!id) return openOverlay("models", { tab: "installed" });
   try {
-    await api("/api/load", { method: "POST", body: { model: id, engine: "llamacpp", options } });
+    await api("/api/load", { method: "POST", body: { model: id, engine: "llamacpp", options, ...extra } });
     feed("plan", `loading ${id}…`);
     closeOverlay();
     poll();
@@ -883,7 +890,7 @@ async function ovModels(o) {
     h += ms.length ? `<div class="rows">` + ms.map((m) => `<div class="row mrow">
       <div><div class="name" data-meta="${esc(m.quant)} · ${human(m.size)}">${esc(m.name)}${m.source !== "talos" ? `<span class="tag src">${esc(srcLabel(m))}</span>` : ""}${m.mmproj ? '<span class="tag">vision</span>' : ""}${m.drafter ? '<span class="tag">drafter</span>' : ""}</div><div class="sub" title="${esc(m.path)}">${esc(m.repo || m.path)}</div></div>
       <div class="lbl">${esc(m.quant)}</div><div class="dimtxt">${human(m.size)}${m.parts > 1 ? ` · ${m.parts} parts` : ""}</div>
-      <div class="acts">${m.complete ? `<button class="btn" data-load="${esc(m.id)}">Load</button><button class="btn sec2" data-plan="${esc(m.id)}">Plan</button><button class="btn sec2" data-info="${esc(m.id)}">Info</button>` : `<span class="warntxt">${m.downloading ? "downloading…" : "parts missing"}</span>`}${m.external ? `<button class="btn sec2" data-hide="${esc(m.id)}" data-name="${esc(m.name)}" data-src="${esc(m.source)}">Hide</button>` : `<button class="btn danger" data-del="${esc(m.id)}">Delete</button>`}</div></div>`).join("") + `</div>`
+      <div class="acts">${m.complete ? `<button class="btn" data-load="${esc(m.id)}">Load</button><button class="btn sec2" data-plan="${esc(m.id)}" title="every load option, like LM Studio, saved for this model">⚙ Settings</button><button class="btn sec2" data-info="${esc(m.id)}">Info</button>` : `<span class="warntxt">${m.downloading ? "downloading…" : "parts missing"}</span>`}${m.external ? `<button class="btn sec2" data-hide="${esc(m.id)}" data-name="${esc(m.name)}" data-src="${esc(m.source)}">Hide</button>` : `<button class="btn danger" data-del="${esc(m.id)}">Delete</button>`}</div></div>`).join("") + `</div>`
       : `<div class="note">No models on this PC yet. Click <b>Open a .gguf…</b> if you have one, or open <span class="cmd" data-tab-go="get">Get any model</span> to download one (DeepSeek-V4.1-Flash-1214 is under <span class="cmd" data-tab-go="featured">Featured MoE</span>).</div>`;
     body().innerHTML = h;
     $("#pickb").onclick = () => pickGguf();
@@ -1089,18 +1096,114 @@ function planOptsForm(o = {}) {
 }
 const readPlanOpts = () => ({ ctx: parseInt($("#po-ctx").value, 10), kv_type: $("#po-kv").value, users: parseInt($("#po-users").value, 10) || 1, use_gpu: $("#po-gpu").checked });
 
+// ---- load settings (LM Studio style): every llama.cpp load option, remembered per model
+function msField(f, desc, val) {
+  const d = desc.defaults || {}, facts = desc.facts || {};
+  const saved = Object.prototype.hasOwnProperty.call(desc.saved || {}, f.key);
+  const dv = d[f.key];
+  let input;
+  if (f.kind === "select" || f.kind === "bool") {
+    const choices = f.kind === "bool" ? ["on", "off"] : f.choices.filter((c) => c !== "auto");
+    const cur = f.kind === "bool" ? (val === true ? "on" : val === false ? "off" : "") : (val ?? "");
+    const defTxt = f.kind === "bool" ? `default (${(dv ?? f.default) ? "on" : "off"})`
+      : dv && dv !== "auto" && f.key !== "kv_type_v" ? `default (${dv})` : "auto";
+    input = `<select class="in ms-f" data-k="${f.key}" data-kind="${f.kind}"><option value="">${esc(defTxt)}</option>${choices.map((c) => `<option ${c === cur ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>`;
+  } else {
+    let ph = "auto";
+    if (f.key === "experts_used" && facts.n_expert_used) ph = `auto (${facts.n_expert_used})`;
+    else if (dv !== undefined && dv !== null && dv !== 0 && dv !== "" && f.key !== "gpu_layers") ph = `default (${dv})`;
+    const max = f.max_fact ? facts[f.max_fact] : f.max;
+    input = `<input class="in ms-f" data-k="${f.key}" data-kind="${f.kind}" type="number" step="${f.kind === "float" ? "any" : "1"}"${f.min !== undefined ? ` min="${f.min}"` : ""}${max ? ` max="${max}"` : ""} placeholder="${esc(ph)}" value="${val ?? ""}">`;
+    if (f.max_fact && max) input += `<span class="dimtxt ms-of">/ ${max}</span>`;
+    if (f.key === "ctx" && facts.n_ctx_train) input += `<span class="dimtxt ms-of">/ ${ktok(facts.n_ctx_train)}</span>`;
+  }
+  return `<label class="ms-row" data-help="${esc(f.help || "")}"><span class="lbl${saved ? " ms-saved" : ""}" title="${esc(f.help || "")}">${esc(f.label)}</span><span class="ms-in">${input}</span></label>`;
+}
+function msRead() {
+  const v = {};
+  $$(".ms-f").forEach((el) => {
+    const raw = el.value.trim();
+    if (raw === "") return;
+    const kind = el.dataset.kind;
+    v[el.dataset.k] = kind === "bool" ? raw === "on" : kind === "int" ? parseInt(raw, 10) : kind === "float" ? parseFloat(raw) : raw;
+  });
+  return v;
+}
+async function ovModelSettings(o) {
+  const id = o.planFor;
+  body().innerHTML = `<div class="dimtxt">reading the model…</div>`;
+  let desc;
+  try { desc = await api(`/api/load-settings?model=${encodeURIComponent(id)}`, { timeout: 30000 }); }
+  catch (e) { body().innerHTML = `<div class="note err">${esc(e.message)}</div>`; return; }
+  const vals = o.values || desc.saved || {};
+  const nSaved = Object.keys(desc.saved || {}).length;
+  const groups = [];
+  for (const f of desc.schema) {
+    let g = groups.find((x) => x.name === f.group);
+    if (!g) groups.push((g = { name: f.group, fields: [] }));
+    g.fields.push(f);
+  }
+  body().innerHTML = `<div class="toolbar"><span class="gold">Load settings · ${esc(desc.name)}</span>
+      <span class="dimtxt">${nSaved ? `${nSaved} saved setting${nSaved > 1 ? "s" : ""} for this model <span class="ms-saved"></span>` : "Talos's defaults (nothing saved for this model)"}</span></div>
+    <div class="dimtxt" style="margin-bottom:8px">Empty fields are <b>auto</b>: Talos plans them for this PC. Anything you set is used as-is, and the estimate below updates as you type.</div>
+    <div class="msgrid">${groups.map((g) => `<div class="msgroup"><div class="sec">${esc(g.name)}</div>${g.fields.map((f) => msField(f, desc, vals[f.key])).join("")}</div>`).join("")}</div>
+    <div class="dimtxt" id="ms-hint">&nbsp;</div>
+    <div class="toolbar" style="margin-top:8px"><button class="btn big" id="ms-load">Load</button>
+      <label class="lbl"><input type="checkbox" id="ms-remember" checked> remember for this model</label>
+      <button class="btn sec2" id="ms-save">Save without loading</button><button class="btn sec2" id="ms-reset">Reset to auto</button>
+      <span class="dimtxt" id="ms-state"></span></div>
+    <div id="ms-plan"><div class="dimtxt">planning…</div></div>`;
+  let timer = null, seq = 0;
+  const replan = async () => {
+    const my = ++seq;
+    $("#ms-state").textContent = "re-planning…";
+    try {
+      const d = await api("/api/plan", { method: "POST", body: { model: id, options: msRead(), ignore_saved: true }, timeout: 60000 });
+      if (my !== seq || !$("#ms-plan")) return;
+      $("#ms-plan").innerHTML = planView(d.plan, d.args, d.model);
+      $("#ms-state").textContent = "";
+    } catch (e) {
+      if (my !== seq || !$("#ms-plan")) return;
+      $("#ms-state").textContent = "";
+      $("#ms-plan").innerHTML = `<div class="note err">${esc(e.message)}</div>`;
+    }
+  };
+  $$(".ms-f").forEach((el) => {
+    el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => { clearTimeout(timer); timer = setTimeout(replan, 500); });
+  });
+  $$(".ms-row").forEach((r) => {
+    const show = () => ($("#ms-hint").textContent = r.dataset.help || "\u00a0");
+    r.addEventListener("mouseenter", show);
+    r.addEventListener("focusin", show);
+  });
+  const save = async () => {
+    const r = await api("/api/load-settings", { method: "POST", body: { model: id, settings: msRead() } });
+    return Object.keys(r.saved || {}).length;
+  };
+  $("#ms-load").onclick = async () => {
+    const v = msRead();
+    try { if ($("#ms-remember").checked) await save(); } catch (e) { return toast(e.message, true); }
+    loadModel(id, v, { ignore_saved: true });
+  };
+  $("#ms-save").onclick = async () => {
+    try { const n = await save(); toast(n ? `saved ${n} setting${n > 1 ? "s" : ""} for this model` : "this model is back on Talos's defaults"); ovModelSettings({ planFor: id }); }
+    catch (e) { toast(e.message, true); }
+  };
+  $("#ms-reset").onclick = () => { $$(".ms-f").forEach((el) => (el.value = "")); replan(); toast("all fields on auto · Save or Load to keep it"); };
+  replan();
+}
+
 async function ovEngine(o) {
-  if (o.planFor || o.remote) {
-    const target = o.planFor ? { model: o.planFor } : o.remote;
-    body().innerHTML = `<div class="dimtxt">${o.remote ? "reading GGUF headers from Hugging Face (no weights are downloaded)…" : "planning…"}</div>`;
+  if (o.planFor) return ovModelSettings(o);
+  if (o.remote) {
+    const target = o.remote;
+    body().innerHTML = `<div class="dimtxt">reading GGUF headers from Hugging Face (no weights are downloaded)…</div>`;
     try {
       const d = await api("/api/plan", { method: "POST", body: { ...target, options: o.options } });
       body().innerHTML = `<div class="gold" style="margin-bottom:8px">Plan for ${esc(d.plan.model)}</div>` + planOptsForm(o.options) + planView(d.plan, d.args, d.model);
       $("#po-re").onclick = () => ovEngine({ ...o, options: readPlanOpts() });
-      if (o.planFor) $("#po-extra").innerHTML = `<button class="btn" id="po-load">Load with these settings</button>`;
-      else $("#po-extra").innerHTML = `<button class="btn" id="po-dl">Download this variant</button>`;
-      if ($("#po-load")) $("#po-load").onclick = () => loadModel(o.planFor, readPlanOpts());
-      if ($("#po-dl")) $("#po-dl").onclick = async () => {
+      $("#po-extra").innerHTML = `<button class="btn" id="po-dl">Download this variant</button>`;
+      $("#po-dl").onclick = async () => {
         try { const j = await api("/api/download", { method: "POST", body: o.remote }); toast(`downloading ${j.label}`); closeOverlay(); poll(); }
         catch (e) { toast(e.message, true); }
       };
@@ -1639,7 +1742,11 @@ async function ovServer() {
     <div class="toolbar" style="margin:16px 0 6px"><span class="sec" style="margin:0">Quick start</span><div class="tabs" id="sv-snips">${["powershell", "curl", "python", "javascript"].map((k) => `<button data-snip="${k}" class="${k === snip ? "on" : ""}">${k}</button>`).join("")}</div>
       <span class="muted">apps with an OpenAI or LM Studio option work too: give them the URL above</span></div>
     <div class="md"><pre><span class="lang" id="sv-lang"></span><button class="copy">copy</button><code id="sv-code"></code></pre></div>
-    <div class="toolbar" style="margin:14px 0 4px"><span class="sec" style="margin:0">Requests</span><span class="muted" id="sv-totals"></span><span style="flex:1"></span><button class="btn sec2" id="sv-clear">clear</button></div>
+    <div class="toolbar" style="margin:14px 0 4px"><span class="sec" style="margin:0">Connected apps</span><span class="muted">apps that used the API (this server, or /v1 on Talos's own port) · your Talos window and terminal aren't listed</span></div>
+    <div id="sv-apps" style="overflow-x:auto"></div>
+    <div class="toolbar" style="margin:14px 0 4px"><span class="sec" style="margin:0">Request log</span><span class="muted" id="sv-totals"></span><span style="flex:1"></span>
+      <label class="lbl"><input type="checkbox" id="sv-errs"> errors only</label><button class="btn sec2" id="sv-clear">clear</button></div>
+    <div class="muted" style="font-size:12px;margin-bottom:4px">Never the prompts or the answers: only who asked, for what, and how it went. Also kept in <span class="acc" id="sv-file"></span> <button class="btn sec2" id="sv-copyfile">copy path</button></div>
     <div id="sv-log" style="overflow-x:auto"></div>`;
 
   const send = async (payload) => {
@@ -1674,11 +1781,25 @@ async function ovServer() {
         <div class="acts"><button class="btn sec2" data-copytext="${esc(m.id)}">copy id</button>${m.loaded ? "" : `<button class="btn" data-svload="${esc(m.model_id)}">load</button>`}</div></div>`).join("")
       : `<div class="note">No models yet. <span class="cmd" data-cmd="/models featured">Download one</span>.</div>`;
     $$("[data-svload]").forEach((b) => (b.onclick = () => loadModel(b.dataset.svload)));
-    $("#sv-totals").textContent = `${s.totals.requests} requests · ${s.totals.tokens.toLocaleString()} tokens generated`;
-    $("#sv-log").innerHTML = s.requests.length ? `<table class="reqs"><tr><th>time</th><th>client</th><th>request</th><th>model</th><th>status</th><th>tokens</th><th>speed</th><th>took</th></tr>${s.requests.map((r) => `<tr>
-        <td>${new Date(r.t * 1000).toLocaleTimeString()}</td><td>${esc(r.client)}</td><td>${esc(r.method)} ${esc(r.path)}${r.stream ? ' <span class="muted">stream</span>' : ""}</td><td>${esc(r.model || "–")}</td>
-        <td class="${r.status < 300 ? "oktxt" : r.status < 500 ? "warntxt" : "errtxt"}">${r.status ?? "–"}</td><td>${r.tokens ?? "–"}</td><td>${r.tok_s ? r.tok_s + " tok/s" : "–"}</td><td>${r.ms >= 1000 ? (r.ms / 1000).toFixed(1) + "s" : r.ms + "ms"}</td></tr>`).join("")}</table>`
-      : `<div class="muted">no requests yet: try the quick start above</div>`;
+    const t = s.totals;
+    $("#sv-totals").textContent = `${t.requests} requests · ${(t.prompt_tokens || 0).toLocaleString()} tokens in · ${t.tokens.toLocaleString()} out${t.errors ? ` · ${t.errors} failed` : ""}`;
+    $("#sv-file").textContent = s.log_file || "";
+    $("#sv-copyfile").dataset.copytext = s.log_file || "";
+    const ms = (v) => (v == null ? "–" : v >= 1000 ? (v / 1000).toFixed(1) + "s" : v + "ms");
+    const ago = (ts) => { const d = Date.now() / 1000 - ts; return d < 60 ? "just now" : d < 3600 ? Math.floor(d / 60) + " min ago" : new Date(ts * 1000).toLocaleTimeString(); };
+    const from = (c) => (c.local ? "this PC" : esc(c.client));
+    $("#sv-apps").innerHTML = (s.clients || []).length ? `<table class="reqs"><tr><th></th><th>app</th><th>from</th><th>via</th><th>connected</th><th>last request</th><th>requests</th><th>tokens out</th><th>last model</th></tr>${s.clients.map((c) => `<tr title="${esc(c.agent || "")}">
+        <td>${c.active ? '<span class="live-dot">●</span>' : '<span class="muted">○</span>'}</td><td class="gold">${esc(c.app)}</td><td>${from(c)}</td><td class="muted">${esc(c.via.join(", "))}</td>
+        <td>${ago(c.since || c.first)}</td><td>${c.active ? '<span class="acc">working…</span>' : ago(c.last)}${c.last_status >= 400 ? ` <span class="errtxt">${c.last_status}</span>` : ""}</td><td>${c.requests}</td><td>${(c.tokens || 0).toLocaleString()}</td><td>${esc(c.last_model || "–")}</td></tr>`).join("")}</table>`
+      : `<div class="muted">no app has connected yet. Point one at the URL above${s.running ? "" : " once the server is running"}, or at /v1 on Talos's own port.</div>`;
+    const errsOnly = $("#sv-errs")?.checked;
+    const reqs = s.requests.filter((r) => !errsOnly || (r.status || 0) >= 400);
+    $("#sv-log").innerHTML = reqs.length ? `<table class="reqs"><tr><th>time</th><th>app</th><th>from</th><th>request</th><th>model</th><th>status</th><th>tokens in → out</th><th>first token</th><th>speed</th><th>took</th></tr>${reqs.map((r) => `<tr>
+        <td>${new Date(r.t * 1000).toLocaleTimeString()}${r.count > 1 ? ` <span class="muted">×${r.count}</span>` : ""}</td><td>${esc(r.app || "–")}</td><td>${r.local ? "this PC" : esc(r.client)}<span class="muted"> · ${esc((r.via || "").replace(/^.*:/, ":"))}</span></td>
+        <td>${esc(r.method)} ${esc(r.path)}${r.stream ? ' <span class="muted">stream</span>' : ""}</td><td>${esc(r.model || "–")}</td>
+        <td class="${(r.status || 0) < 300 ? "oktxt" : r.status < 500 ? "warntxt" : "errtxt"}" title="${esc(r.error || "")}">${r.status ?? "–"}${r.finish && r.finish !== "stop" ? ` <span class="muted">${esc(r.finish)}</span>` : ""}${r.error ? `<div class="reqerr">${esc(r.error)}</div>` : ""}</td>
+        <td>${r.prompt_tokens ?? "–"} → ${r.tokens ?? "–"}</td><td>${ms(r.ttft_ms)}</td><td>${r.tok_s ? r.tok_s + " tok/s" : "–"}</td><td>${ms(r.ms)}</td></tr>`).join("")}</table>`
+      : `<div class="muted">${errsOnly ? "no failed requests" : "no requests yet: try the quick start above"}</div>`;
     snippet();
   };
   draw();
@@ -1689,6 +1810,7 @@ async function ovServer() {
   const port = $("#sv-port");
   port.onkeydown = (e) => { if (e.key === "Enter" && port.value !== String(cfg().server_port)) send({ settings: { server_port: port.value } }).then((ok) => { if (!ok) port.value = cfg().server_port; }); };
   $("#sv-clear").onclick = () => send({ action: "clear" });
+  $("#sv-errs").onchange = () => draw();
   $$("#sv-snips button").forEach((b) => (b.onclick = () => { snip = b.dataset.snip; $$("#sv-snips button").forEach((x) => x.classList.toggle("on", x === b)); snippet(); }));
   body().onclick = (e) => {
     const c = e.target.closest("[data-copytext]");

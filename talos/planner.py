@@ -100,6 +100,26 @@ class PlanOptions:
     moe_cache_ok: bool = False           # the backend has --moe-cache-mib and can see a GPU
     gpu_max_buffer: int = 0              # largest single GPU buffer the driver allows (Vulkan); 0 = no limit
     load_mode: str = ""                  # force llama.cpp's --load-mode (a self-repair sets "mmap")
+    # LM Studio-style load settings. -1 / 0 / "" / "auto" = Talos decides.
+    gpu_layers: int = -1                 # layers on the GPU (llama.cpp -ngl, last layers first)
+    cpu_moe_layers: int = -1             # keep the experts of the first N layers on the CPU (like --n-cpu-moe)
+    kv_type_v: str = ""                  # V cache type ("" = same as the K cache)
+    kv_offload: bool = True              # KV cache on the GPU; False keeps it in RAM (-nkvo)
+    flash_attn: str = "auto"             # auto | on | off
+    batch: int = 0                       # logical batch size (-b)
+    ubatch: int = 0                      # physical batch size (-ub)
+    threads_batch: int = 0               # prompt-processing threads (-tb)
+    rope_freq_base: float = 0.0          # 0 = from the model
+    rope_freq_scale: float = 0.0         # 0 = from the model
+    rope_scaling: str = ""               # none | linear | yarn, "" = from the model
+    experts_used: int = 0                # active experts per token, 0 = from the model
+    seed: int = -1                       # -1 = random
+    kv_unified: str = "auto"             # auto | on | off: one KV cache shared by all parallel slots
+    split_mode: str = ""                 # layer | row | none across several GPUs, "" = llama.cpp's default
+    main_gpu: int = -1
+    mmap: str = "auto"                   # auto | on | off ("Try mmap()"; off copies the weights into RAM)
+    swa_full: bool = False               # full-size sliding-window cache
+    reasoning: str = "auto"              # auto | on | off (thinking)
 
 
 @dataclass
@@ -135,6 +155,10 @@ class Plan:
     backend: str = ""
     alternatives: dict[str, Any] = field(default_factory=dict)
     load_mode: str = ""                  # forced --load-mode, "" = Talos decides in build_args
+    kv_type_v: str = ""                  # V cache type when it differs from kv_type
+    batch: int = 0                       # logical batch size, 0 = Talos decides
+    extra: dict[str, Any] = field(default_factory=dict)   # load settings that only become llama.cpp flags
+    manual: bool = False                 # the user placed the layers (GPU layers / experts on CPU)
 
     def to_dict(self, with_ranges: bool = False) -> dict[str, Any]:
         d = asdict(self)
@@ -159,6 +183,12 @@ def kv_bytes_per_token(mi: ModelInfo, kv_type: str) -> float:
     vl = int(mi.a("attention.value_length", hd) or hd)
     heads = sum(int(x) for x in hkv) if isinstance(hkv, list) else int(hkv or 8) * n_layer
     return heads * (kl + vl) * bpe
+
+
+def _num(v: float) -> str:
+    """A number as llama.cpp reads it: 1000000, not 1e+06."""
+    v = float(v)
+    return str(int(v)) if v.is_integer() else repr(v)
 
 
 def _regex_layers(layers: list[int], all_layers: set[int]) -> str:
@@ -216,35 +246,45 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
     ubatch = 512
     if gpus and is_moe and expert_total > raw_gpu * 0.5:
         ubatch = 1024  # bigger micro-batches make prompt processing over CPU experts cheaper
+    if opts.ubatch > 0:
+        ubatch = int(opts.ubatch)
 
     def compute_est() -> int:
         if opts.compute_bytes:
             return opts.compute_bytes
         return int(0.45 * GB + mi.n_embd * ubatch * 4 * 16 + min(mi.n_vocab, 300_000) * 4 * 8)
 
-    kv_type = opts.kv_type if opts.kv_type != "auto" else "f16"
+    kv_type = opts.kv_type if opts.kv_type not in ("auto", "") else "f16"
+    kv_v_fixed = opts.kv_type_v not in ("", "auto")
 
     users = max(1, int(opts.users or 1))
 
-    def kv_total(kt: str) -> int:
-        per = opts.kv_bytes_per_token * KV_BYTES.get(kt, 2) / 2 if opts.kv_bytes_per_token else kv_bytes_per_token(mi, kt)
-        return int(per * ctx * users)
+    def kv_total(kt: str, vt: str | None = None) -> int:
+        vt = vt or (opts.kv_type_v if kv_v_fixed else kt)
+
+        def per(t: str) -> float:
+            return opts.kv_bytes_per_token * KV_BYTES.get(t, 2) / 2 if opts.kv_bytes_per_token else kv_bytes_per_token(mi, t)
+        return int((per(kt) + per(vt)) / 2 * ctx * users)
 
     compute = compute_est() if gpus else int(0.4 * GB)
     kvb = kv_total(kv_type)
-    if gpus and opts.kv_type == "auto":
+    kv_gpu = (lambda b: b) if opts.kv_offload else (lambda b: 0)   # -nkvo keeps the KV cache in RAM
+    if gpus and opts.kv_type in ("auto", "") and opts.kv_offload:
         if raw_gpu - kvb - compute < core_total + output and raw_gpu - kv_total("q8_0") - compute > (raw_gpu - kvb - compute):
             kv_type = "q8_0"
             kvb = kv_total(kv_type)
             if raw_gpu - kvb - compute < core_total + output:
                 warnings.append("KV cache quantised to q8_0 to make room for the model")
+    kv_type_v = opts.kv_type_v if kv_v_fixed else kv_type
+    if kv_type_v not in ("f16", "bf16", "f32") and opts.flash_attn == "off":
+        warnings.append(f"a {kv_type_v} V cache needs flash attention, which is off: llama.cpp may refuse to load")
 
     layer_core_gpu = [False] * n_layer
     expert_place: dict[tuple[int, str], str] = {}
     gpu_used = 0
     output_on_gpu = False
 
-    budget = raw_gpu - kvb - compute if gpus else 0
+    budget = raw_gpu - kv_gpu(kvb) - compute if gpus else 0
     if not gpus or budget <= 0:
         mode, ngl = "cpu", 0
         if gpus:
@@ -279,6 +319,43 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
         warnings.append(f"only {k}/{n_layer} layers' attention fits on the GPU; expect slower prompt processing")
     for key in expert_tensors:
         expert_place.setdefault(key, "cpu")
+
+    manual = bool(gpus) and (opts.gpu_layers >= 0 or opts.cpu_moe_layers >= 0)
+    if manual:
+        # The user's layout, as LM Studio does it: the last k layers on the GPU (llama.cpp -ngl), and the
+        # experts of the first n layers kept on the CPU (--n-cpu-moe). Talos only estimates and warns.
+        k = n_layer if opts.gpu_layers < 0 else max(0, min(n_layer, int(opts.gpu_layers)))
+        layer_core_gpu = [i >= n_layer - k for i in range(n_layer)]
+        output_on_gpu = k >= n_layer
+        ngl = 999 if k >= n_layer else k
+        gpu_used = sum(core[i] for i in range(n_layer) if layer_core_gpu[i]) + \
+            ((output + misc) if output_on_gpu else 0)
+        remaining = budget - gpu_used
+        expert_place = {}
+        for layer in sorted(experts):
+            on_gpu = layer < n_layer and layer_core_gpu[layer]
+            for sub in sorted(experts[layer], key=lambda s: experts[layer][s]):
+                size = experts[layer][sub]
+                if opts.cpu_moe_layers >= 0:
+                    where = "vram" if on_gpu and layer >= opts.cpu_moe_layers else "cpu"
+                else:
+                    where = "vram" if on_gpu and size <= remaining else "cpu"
+                if where == "vram":
+                    remaining -= size
+                    gpu_used += size
+                expert_place[(layer, sub)] = where
+        for key in expert_tensors:
+            expert_place.setdefault(key, "cpu")
+        mode = "cpu" if not k else "gpu" if k >= n_layer and all(v == "vram" for v in expert_place.values()) \
+            else "hybrid"
+        what = f"{k} of {n_layer} layers on the GPU"
+        if opts.cpu_moe_layers >= 0 and is_moe:
+            what += f", the experts of the first {min(n_layer, opts.cpu_moe_layers)} layers on the CPU"
+        warnings[:] = [w for w in warnings if not w.startswith("only ")]
+        warnings.append(f"your GPU offload settings: {what}")
+        if gpu_used > budget:
+            warnings.append(f"that puts {gpu_used / GB:.1f} GB on the GPU, more than the {max(0, budget) / GB:.1f} GB "
+                            "free after the KV cache: the load may run out of memory")
 
     def cache_cap(place: dict[tuple[int, str], str]) -> int:
         """Largest MoE cache llama.cpp can allocate when no GPU buffer may exceed opts.gpu_max_buffer.
@@ -316,9 +393,11 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
         ram_reserve = int(opts.ram_reserve_gb * GB) if opts.ram_reserve_gb else max(4 * GB, int(ram_total * 0.12))
         ram_budget = ram_total - ram_reserve
         if any(g.shares_ram for g in gpus):
-            ram_budget -= gpu_bytes + (kvb if ngl else 0) + compute
+            ram_budget -= gpu_bytes + (kv_gpu(kvb) if ngl else 0) + compute
         if mode == "cpu":
             ram_budget -= kvb + compute
+        elif not opts.kv_offload:
+            ram_budget -= kvb
         ram_budget = max(int(1 * GB), ram_budget)
 
         cpu_core = sum(core[i] for i in range(n_layer) if not layer_core_gpu[i]) + (0 if output_on_gpu else output) \
@@ -357,7 +436,7 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
         # ---- flags
         # The MoE cache pins the memory-mapped host experts in place, so they must stay mapped (no repack).
         no_repack = bool(cache) or streaming or cpu_bytes > 0.4 * ram_total
-        if cache:
+        if cache and opts.mlock != "on":
             mlock = False
         elif opts.mlock == "on":
             mlock = not streaming
@@ -382,7 +461,8 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
 
         # ---- speed estimate (decode, single stream): tau = sum over resources of bytes / bandwidth,
         # plus the per-layer synchronisation the chosen expert path costs on this backend.
-        frac = (mi.n_expert_used / mi.n_expert) if (mi.n_expert and mi.n_expert_used) else 1.0
+        used = opts.experts_used if opts.experts_used > 0 else mi.n_expert_used
+        frac = min(1.0, used / mi.n_expert) if (mi.n_expert and used) else 1.0
         exp_v = sum(experts[k[0]][k[1]] for k, v in tier_of.items() if v == "vram")
         exp_r = sum(experts[k[0]][k[1]] for k, v in tier_of.items() if v == "ram")
         exp_s = sum(experts[k[0]][k[1]] for k, v in tier_of.items() if v == "ssd")
@@ -432,6 +512,14 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
         if cache:
             estimate["hit_rate"] = round(hit, 3)
 
+        load_mode = opts.load_mode
+        if opts.mmap == "off" and not load_mode:
+            load_mode = "mlock" if mlock else "none"
+            if cpu_bytes > ram_budget:
+                warn.append("mmap is off, so llama.cpp copies the weights into RAM, and they don't fit there: "
+                            "the load will fail. Turn mmap back on (auto) for a model this big")
+        elif opts.mmap == "on" and not load_mode:
+            load_mode = "mmap+mlock" if mlock else "mmap"
         if hw.disk_kind == "HDD" and streaming:
             warn.append("model streams from a hard disk; expect well under 1 token/s. Move models to an NVMe SSD.")
         if cache and exp_v:
@@ -472,10 +560,27 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
             budgets={"vram": int(max(0, budget)), "ram": int(ram_budget), "disk_free": hw.disk_free},
             kv_bytes=int(kvb), compute_bytes=int(compute), estimate=estimate, layers=layers,
             warnings=warn, warm_ranges=warm, users=users, model_bytes=mi.total_bytes,
-            experts=mi.n_expert, experts_used=mi.n_expert_used,
+            experts=mi.n_expert, experts_used=opts.experts_used if opts.experts_used > 0 else mi.n_expert_used,
             verdict=verdict, strategy="cache" if cache else "static",
-            moe_cache_mib=int(cache // MB), moe_cache_share=share, backend=opts.backend, load_mode=opts.load_mode,
+            moe_cache_mib=int(cache // MB), moe_cache_share=share, backend=opts.backend, load_mode=load_mode,
+            kv_type_v=kv_type_v if kv_type_v != kv_type else "", batch=max(0, int(opts.batch)),
+            extra=extra, manual=manual,
         )
+
+    extra = {k: v for k, v in (
+        ("flash_attn", opts.flash_attn if opts.flash_attn in ("on", "off") else ""),
+        ("kv_offload", None if opts.kv_offload else False),
+        ("threads_batch", opts.threads_batch if opts.threads_batch > 0 else None),
+        ("rope_freq_base", opts.rope_freq_base or None), ("rope_freq_scale", opts.rope_freq_scale or None),
+        ("rope_scaling", opts.rope_scaling if opts.rope_scaling in ("none", "linear", "yarn") else ""),
+        ("experts_used", opts.experts_used if opts.experts_used > 0 and is_moe else None),
+        ("seed", opts.seed if opts.seed >= 0 else None),
+        ("kv_unified", opts.kv_unified if opts.kv_unified in ("on", "off") else ""),
+        ("split_mode", opts.split_mode if opts.split_mode in ("layer", "row", "none") else ""),
+        ("main_gpu", opts.main_gpu if opts.main_gpu >= 0 else None),
+        ("swa_full", True if opts.swa_full else None),
+        ("reasoning", opts.reasoning if opts.reasoning in ("on", "off") else ""),
+    ) if v not in (None, "")}
 
     n_moe = len(experts)
     static = finish(expert_place, 0, mode)
@@ -483,7 +588,7 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
     # cache keeps the ones the conversation uses, instead of pinning whole layers to the GPU.
     full_dense = gpus and ngl and all(layer_core_gpu) and output_on_gpu
     if is_moe and full_dense and opts.moe_cache_ok and opts.moe_cache != "off" \
-            and any(v == "cpu" for v in expert_place.values()):
+            and (not manual or opts.moe_cache == "on") and any(v == "cpu" for v in expert_place.values()):
         room = budget - (core_total + output)
         usable = max(0, room * 0.96 - 128 * MB)
         cache = int(min(expert_total, usable))
@@ -557,28 +662,66 @@ def build_args(p: Plan, model_path: str, caps: set[str], port: int, help_text: s
     else:
         for ot in p.overrides:
             a += ["-ot", ot]
-    if p.kv_type not in ("f16", "auto"):
-        a += ["-ctk", p.kv_type, "-ctv", p.kv_type]
-        if not re.search(r"flash-attn\s+\[?on\|off\|auto", help_text) and _caps_has(caps, "-fa", "--flash-attn"):
-            a += ["-fa"]
+    x = p.extra or {}
+    kk = p.kv_type if p.kv_type not in ("auto", "") else "f16"
+    kv = p.kv_type_v or kk
+    if kk != "f16" or kv != "f16":
+        a += ["-ctk", kk, "-ctv", kv]
+    new_fa = bool(re.search(r"flash-attn\s+\[?on\|off\|auto", help_text))
+    if _caps_has(caps, "-fa", "--flash-attn"):
+        if x.get("flash_attn") in ("on", "off"):
+            a += ["-fa", x["flash_attn"]] if new_fa else (["-fa"] if x["flash_attn"] == "on" else [])
+        elif kv not in ("f16", "bf16", "f32") and not new_fa:
+            a += ["-fa"]   # older builds: a quantised V cache needs flash attention switched on
+    if x.get("kv_offload") is False and _caps_has(caps, "-nkvo", "--no-kv-offload"):
+        a += ["-nkvo"]
+    if x.get("threads_batch") and _caps_has(caps, "-tb", "--threads-batch"):
+        a += ["-tb", str(x["threads_batch"])]
     if p.no_repack and _caps_has(caps, "--no-repack", "-nr"):
         a += ["--no-repack"]
     # Newer llama.cpp picks --load-mode itself and, with experts kept on the CPU, copies them all into RAM
     # ("none") instead of memory-mapping them: a model bigger than RAM then can't load. Talos memory-maps
     # whenever the host experts are large, are streamed from the SSD, or the MoE cache reads them in place.
     has_lm = _caps_has(caps, "--load-mode", "-lm")
-    mode = p.load_mode or ("mlock" if p.mlock else "mmap" if p.mmap and (
-        p.no_repack or p.strategy == "cache" or p.tiers.get("ssd")) else "")
-    if mode == "mlock" and "--mlock" in caps:
-        a += ["--mlock"]
-    elif mode and has_lm:
+    needs_mmap = p.mmap and (p.no_repack or p.strategy == "cache" or p.tiers.get("ssd"))
+    mode = p.load_mode or (("mmap+mlock" if needs_mmap else "mlock") if p.mlock else "mmap" if needs_mmap else "")
+    if mode and has_lm:
         a += ["--load-mode", mode]
+    else:  # older builds: separate switches
+        if "mlock" in mode and "--mlock" in caps:
+            a += ["--mlock"]
+        if mode in ("none", "mlock") and "--no-mmap" in caps:
+            a += ["--no-mmap"]
     if p.moe_cache_mib and "--moe-cache-mib" in caps:
         a += ["--moe-cache-mib", str(p.moe_cache_mib)]
         if p.moe_cache_share > 0 and "--moe-cache-cpu-share" in caps:
             a += ["--moe-cache-cpu-share", f"{p.moe_cache_share:g}"]
-    if p.ubatch != 512 and _caps_has(caps, "-ub", "--ubatch-size"):
-        a += ["-ub", str(p.ubatch), "-b", str(max(2048, p.ubatch * 2))]
+    if (p.ubatch != 512 or p.batch) and _caps_has(caps, "-ub", "--ubatch-size"):
+        if p.ubatch != 512:
+            a += ["-ub", str(p.ubatch)]
+        a += ["-b", str(p.batch or max(2048, p.ubatch * 2))]
+    if x.get("rope_freq_base") and "--rope-freq-base" in caps:
+        a += ["--rope-freq-base", _num(x["rope_freq_base"])]
+    if x.get("rope_freq_scale") and "--rope-freq-scale" in caps:
+        a += ["--rope-freq-scale", _num(x["rope_freq_scale"])]
+    if x.get("rope_scaling") and "--rope-scaling" in caps:
+        a += ["--rope-scaling", x["rope_scaling"]]
+    if x.get("experts_used") and p.arch and "--override-kv" in caps:
+        a += ["--override-kv", f"{p.arch}.expert_used_count=int:{int(x['experts_used'])}"]
+    if x.get("seed") is not None and _caps_has(caps, "-s", "--seed"):
+        a += ["-s", str(int(x["seed"]))]
+    if x.get("kv_unified") == "on" and _caps_has(caps, "-kvu", "--kv-unified"):
+        a += ["-kvu"]
+    elif x.get("kv_unified") == "off" and _caps_has(caps, "-no-kvu", "--no-kv-unified"):
+        a += ["-no-kvu"]
+    if x.get("split_mode") and _caps_has(caps, "-sm", "--split-mode"):
+        a += ["-sm", x["split_mode"]]
+    if x.get("main_gpu") is not None and _caps_has(caps, "-mg", "--main-gpu"):
+        a += ["-mg", str(int(x["main_gpu"]))]
+    if x.get("swa_full") and "--swa-full" in caps:
+        a += ["--swa-full"]
+    if x.get("reasoning") in ("on", "off") and _caps_has(caps, "-rea", "--reasoning"):
+        a += ["--reasoning", x["reasoning"]]
     if "--jinja" in caps:
         a += ["--jinja"]
     if _caps_has(caps, "-np", "--parallel"):

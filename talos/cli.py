@@ -9,6 +9,7 @@
   talos-cli plan <model|repo quant>   show the memory plan
   talos-cli run <model>           load a model and chat
   talos-cli gpu                   GPU vendor check
+  talos-cli requests              apps using the API and their request log (never the prompts)
   talos-cli backend [install <variant>|update]
 """
 
@@ -77,7 +78,8 @@ class Client:
     def stream_chat(self, messages: list[dict], on_delta) -> dict:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3600)
         body = json.dumps({"messages": messages, "stream": True}).encode()
-        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        c.request("POST", "/v1/chat/completions", body=body,
+                  headers={"Content-Type": "application/json", "X-Talos-Client": "cli"})  # not an outside app
         r = c.getresponse()
         if r.status >= 400:
             raise RuntimeError(json.loads(r.read() or b"{}").get("error", {}).get("message", f"HTTP {r.status}"))
@@ -225,6 +227,28 @@ def feed(con, icon: str, text: str, style: str = DIM) -> None:
     t.append(icon + " ", style=LABEL)
     t.append(text, style=style)
     con.print(t)
+
+
+def request_line(r: dict) -> str:
+    """One request from the API log, without its prompt: who, what, how it went."""
+    where = "this PC" if r.get("local") else r.get("client", "?")
+    ms = r.get("ms") or 0
+    took = f"{ms / 1000:.1f}s" if ms >= 1000 else f"{ms}ms"
+    parts = [time.strftime("%H:%M:%S", time.localtime(r["t"])), f"{r.get('app')} ({where})",
+             f"{r['method']} {r['path']}" + (" stream" if r.get("stream") else ""), r.get("model") or "-",
+             str(r.get("status") or "-")]
+    if r.get("tokens") is not None or r.get("prompt_tokens") is not None:
+        parts.append(f"{r.get('prompt_tokens') if r.get('prompt_tokens') is not None else '-'} -> "
+                     f"{r.get('tokens') if r.get('tokens') is not None else '-'} tok")
+    if r.get("tok_s"):
+        parts.append(f"{r['tok_s']} tok/s")
+    if r.get("ttft_ms") is not None:
+        parts.append(f"first token {r['ttft_ms']}ms")
+    parts.append(took)
+    if (r.get("count") or 1) > 1:
+        parts.append(f"x{r['count']}")
+    line = " · ".join(parts)
+    return line + (f"  ({r['error']})" if r.get("error") else "")
 
 
 def show_update(con, st: dict) -> None:
@@ -487,6 +511,10 @@ class Chat:
         t = plan.get("tiers")
         if t:
             parts.append(f"VRAM {gb(t['vram'])} RAM {gb(t['ram'])} SSD {gb(t['ssd'] + t['sparse'])}")
+        ac = st.get("api_clients") or {}
+        if ac.get("apps"):
+            busy = f" · {ac['active']} working" if ac.get("active") else ""
+            parts.append(f'<style fg="{ACCENT}">⇄ {ac["apps"]} app{"s" if ac["apps"] > 1 else ""}{busy}</style>')
         be = st.get("backend") or {}
         parts.append(f'<style fg="#5d5896">{"vLLM" if eng.get("kind") == "vllm" else "llama.cpp·" + be.get("variant", "?")}</style>')
         return HTML(f'<style bg="#120f2e" fg="#b9b5e0"> {" │ ".join(parts)} </style>')
@@ -506,6 +534,7 @@ class Chat:
         from prompt_toolkit.styles import Style
         from . import paths
         banner(self.con, self.cl, animate=True)
+        self._ev_since = time.time()
         threading.Thread(target=self._refresh, daemon=True).start()
         style = Style.from_dict({"prompt": f"bold {ACCENT}", "bottom-toolbar": "noreverse",
                                  "completion-menu.completion.current": "bg:#2b2560 #c4b5fd"})
@@ -514,6 +543,7 @@ class Chat:
                              bottom_toolbar=self.toolbar, refresh_interval=1.0)
         while True:
             try:
+                self._show_connects()
                 self.con.print(f"[{BORDER}]" + "─" * min(self.con.width, 120) + "[/]")
                 line = sess.prompt([("class:prompt", "❯ ")]).strip()
             except (EOFError, KeyboardInterrupt):
@@ -623,6 +653,7 @@ class Chat:
                              ("/users <n>", "concurrent users"), ("/ctx <n>", "context length"), ("/new", "new chat"),
                              ("/system <prompt>", "system prompt"), ("/retry", "regenerate"), ("/undo", "drop last turn"),
                              ("/server [start|stop|lan|key|cors|jit|port]", "local API server for other apps"),
+                             ("/server log", "apps using the API and their requests (never the prompts)"),
                              ("/clear", "clear screen"), ("/quit", "exit")]:
                     t.add_row(Text(c, style=TITLE), Text(d, style=DIM))
                 con.print(f"[{ACCENT}](•̀ᴗ•́)و Available Commands[/]")
@@ -773,9 +804,12 @@ class Chat:
     def server_cmd(self, arg: str) -> None:
         """/server                 status, URLs and model ids
            /server start | stop
+           /server log             connected apps and their requests (never the prompts)
            /server lan on|off · key on|off|new · cors on|off · jit on|off · port <n>"""
         con, cl = self.con, self.cl
         words = arg.split()
+        if words[:1] in (["log"], ["apps"], ["requests"]):
+            return self.server_log()
         flags = {"lan": "server_lan", "key": "server_auth", "auth": "server_auth", "cors": "server_cors", "jit": "server_jit"}
         body: dict = {}
         if words[:1] in (["start"], ["stop"], ["restart"]):
@@ -787,7 +821,7 @@ class Chat:
         elif len(words) == 2 and words[0] == "port":
             body["settings"] = {"server_port": words[1]}
         elif words:
-            feed(con, "?", "usage: /server [start|stop] · lan on|off · key on|off|new · cors on|off · jit on|off · port <n>")
+            feed(con, "?", "usage: /server [start|stop|log] · lan on|off · key on|off|new · cors on|off · jit on|off · port <n>")
             return
         s = cl.call("POST", "/api/server", body) if body else cl.call("GET", "/api/server")
         cfg = s["settings"]
@@ -811,6 +845,35 @@ class Chat:
         if s["running"]:
             mid = (s["models"][0]["id"] if s["models"] else "your-model")
             feed(con, "›", f'any OpenAI client: base_url="{s["url"]}", model="{mid}"', ACCENT)
+
+    def server_log(self, n: int = 15) -> None:
+        con = self.con
+        s = self.cl.call("GET", f"/api/server?n={n}")
+        apps = s.get("clients") or []
+        if not apps:
+            feed(con, "⇄", "no app has used the API yet · /server shows the URL to give them", DIM)
+        for c in apps[:10]:
+            where = "this PC" if c.get("local") else c.get("client")
+            ago = int(time.time() - c["last"])
+            when = "working now" if c.get("active") else ("just now" if ago < 60 else f"{ago // 60} min ago")
+            feed(con, "⇄", f"{c['app']} from {where} via {', '.join(c['via'])} · {c['requests']} requests · "
+                           f"{c['tokens']:,} tokens out · last {when}", OK if c.get("active") else TEXT)
+        reqs = s.get("requests") or []
+        if reqs:
+            t = s["totals"]
+            feed(con, "◆", f"last {len(reqs)} of {t['requests']} requests · {t.get('prompt_tokens', 0):,} tokens in · "
+                           f"{t['tokens']:,} out" + (f" · {t['errors']} failed" if t.get("errors") else ""), TITLE)
+            for r in reversed(reqs):
+                feed(con, "·", request_line(r), ERR if (r.get("status") or 0) >= 400 else DIM)
+            feed(con, "›", f"never the prompts or answers · full log: {s.get('log_file')}", DIM)
+
+    def _show_connects(self) -> None:
+        """Apps that connected since the last prompt (the window shows these live)."""
+        evs = ((self.last_status or {}).get("engine") or {}).get("events") or []
+        for ev in evs:
+            if ev.get("kind") == "connect" and ev["t"] > self._ev_since:
+                feed(self.con, "⇄", ev["text"], ACCENT)
+                self._ev_since = ev["t"]
 
     def wait_ready(self) -> None:
         """Show the load as a live checklist with progress bars until the model is ready or fails."""
@@ -1073,6 +1136,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("ref", nargs="+")
     sub.add_parser("doctor", help="check everything and fix what Talos can")
     sub.add_parser("guide", help="the 4-step setup guide")
+    sub.add_parser("requests", help="apps using the API, and their request log (never the prompts)")
     s = sub.add_parser("update", help="get the newest Talos from the main (public) or dev (private) channel")
     s.add_argument("--check", action="store_true", help="only say whether there is one")
     s.add_argument("--channel", choices=["main", "dev", "auto"], default=None,
@@ -1105,6 +1169,20 @@ def main(argv: list[str] | None = None) -> None:
                 con.print(f"[{TITLE}]on your network[/] [{ACCENT}]{u}[/]")
         if sv.get("error"):
             con.print(f"[{WARN}]{sv['error']}[/]")
+        from rich.markup import escape
+
+        from . import apilog
+        to_feed = apilog.on_connect
+
+        def connected(text, c):
+            if to_feed:
+                to_feed(text, c)
+            con.print(f"[{ACCENT}]⇄ {escape(text)}[/]")
+
+        apilog.on_connect = connected
+        apilog.on_request = lambda r: con.print(
+            f"[{ERR if (r.get('status') or 0) >= 400 else DIM}]  {escape(request_line(r))}[/]")
+        con.print(f"[{DIM}]apps that connect and their requests show here (never the prompts)[/]")
         if a.model:
             if (a.engine or config.get("engine")) == "vllm":
                 ENGINE.load_vllm(a.model)
@@ -1130,6 +1208,8 @@ def main(argv: list[str] | None = None) -> None:
     chat = Chat(con, cl)
     if a.cmd is None:
         return chat.run()
+    if a.cmd == "requests":
+        return chat.server_log(40)
     if a.cmd == "list":
         chat.command("/models")
     elif a.cmd == "search":

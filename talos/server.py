@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from . import (RELEASE_DATE, __version__, backend, catalog, config, finder, gguf, hardware, hub, models, net, paths,
+from . import (RELEASE_DATE, __version__, apilog, backend, catalog, config, finder, gguf, hardware, hub, models, net, loadopts, paths,
                planner, update, vllm_engine)
 from .downloads import DownloadManager
 from .runtime import ENGINE, plan_options
@@ -77,6 +77,7 @@ def api_status(h, q, body):
         "downloads_active": sum(1 for d in dl if d["state"] in ("downloading", "verifying", "queued")),
         "downloads": dl[:6], "models_dir": str(config.models_dir()),
         "api_server": _apiserver().summary(),
+        "api_clients": apilog.summary(),
         "hidden_models": len(finder.hidden()),
         "update": update.summary(), "build": update.build_info(),
     }
@@ -158,7 +159,7 @@ def api_server_control(h, q, body):
     elif action == "stop":
         srv.stop()
     elif action == "clear":
-        srv.LOG.clear()
+        apilog.clear()
     return srv.status(int(q.get("n", 100)))
 
 
@@ -342,6 +343,12 @@ def api_plan(h, q, body):
         if not m:
             raise HTTPError(404, "model not installed")
         mi = gguf.read_local(m["path"])
+        if not body.get("ignore_saved"):
+            overrides = loadopts.merged(m["id"], overrides)
+        try:
+            loadopts.clean({k: v for k, v in overrides.items() if k in loadopts.KEYS})
+        except ValueError as e:
+            raise HTTPError(400, str(e))
         p = planner.plan(mi, hw, plan_options(overrides, m["path"]), model_id=m["id"])
     else:
         repo, key = body.get("repo", ""), body.get("variant", "")
@@ -433,14 +440,38 @@ def api_download_action(h, q, body, jid, action):
     return {"ok": True}
 
 
+@route("GET", "/api/load-settings")
+def api_load_settings(h, q, body):
+    """Every load setting for one model: what each means, what is saved, and the defaults behind them."""
+    m = models.find(q.get("model", ""))
+    if not m:
+        raise HTTPError(404, "model not installed")
+    hw, _ = backend.hardware_now()
+    return loadopts.describe(m, gpus=len(hw.gpus))
+
+
+@route("POST", "/api/load-settings")
+def api_load_settings_save(h, q, body):
+    """Save a model's load settings (empty = back to Talos's defaults)."""
+    m = models.find(body.get("model", ""))
+    if not m:
+        raise HTTPError(404, "model not installed")
+    try:
+        return {"saved": loadopts.save(m["id"], body.get("settings") or {})}
+    except ValueError as e:
+        raise HTTPError(400, str(e))
+
+
 @route("POST", "/api/load")
 def api_load(h, q, body):
     engine = body.get("engine") or config.get("engine")
     try:
+        if engine != "vllm":   # a bad value is an error, not a setting that quietly disappears
+            loadopts.clean({k: v for k, v in (body.get("options") or {}).items() if k in loadopts.KEYS})
         if engine == "vllm":
             ENGINE.load_vllm(body.get("model", ""), body.get("options"))
         else:
-            ENGINE.load(body.get("model", ""), body.get("options"))
+            ENGINE.load(body.get("model", ""), body.get("options"), use_saved=not body.get("ignore_saved"))
     except (ValueError, RuntimeError) as e:
         raise HTTPError(400, str(e))
     return {"ok": True}
@@ -516,11 +547,22 @@ class Handler(BaseHTTPRequestHandler):
     server_version = f"Talos/{__version__}"
     protocol_version = "HTTP/1.1"
 
+    _log: dict[str, Any] | None = None     # this request's entry in the API log (other apps' /v1 calls)
+    _t_first: float | None = None
+
     def log_message(self, fmt, *args):  # quiet
         pass
 
+    def send_response(self, code, message=None):
+        if self._log is not None:
+            self._log["status"] = code
+        super().send_response(code, message)
+
     # ---------------------------------------------------------------- helpers
     def _send(self, code: int, payload: Any, ctype: str = "application/json") -> None:
+        if self._log is not None and code >= 400 and isinstance(payload, dict) and payload.get("error"):
+            err = payload["error"]   # Talos's own message: says what went wrong, quotes nothing from the request
+            self._log["error"] = apilog.clip(err.get("message") if isinstance(err, dict) else err, 160)
         data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -583,6 +625,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _dispatch(self, method: str) -> None:
+        path = urllib.parse.urlsplit(self.path).path
+        v1 = path.startswith("/v1/") or path in ("/health", "/props", "/tokenize", "/detokenize")
+        t0 = time.time()
+        self._t_first = None
+        self._log = apilog.begin(self, f"Talos :{self.server.server_address[1]}") if v1 else None
+        try:
+            self._dispatch_inner(method)
+        finally:
+            if self._log is not None:
+                apilog.end(self._log, t0, self._t_first)
+                self._log = None
+
+    def _dispatch_inner(self, method: str) -> None:
         url = urllib.parse.urlsplit(self.path)
         path = url.path
         try:
@@ -610,7 +665,9 @@ class Handler(BaseHTTPRequestHandler):
         except HTTPError as e:
             self._send(e.code, {"error": str(e)})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+            if self._log is not None:
+                self._log["status"] = self._log["status"] or 499
+                self._log["error"] = self._log["error"] or "the app closed the connection"
         except Exception as e:
             traceback.print_exc()
             try:
@@ -647,6 +704,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, {"error": {"message": msg, "type": "unavailable"}})
         if body is None and method in ("POST", "PUT"):
             body = self._body()
+        if body and self._log is not None and not self._log.get("model"):
+            try:
+                apilog.note_body(self._log, json.loads(body))
+            except ValueError:
+                pass
         if body and (path.startswith("/v1/chat/completions") or path.startswith("/v1/completions")):
             try:
                 req = json.loads(body)
@@ -694,14 +756,18 @@ class Handler(BaseHTTPRequestHandler):
             chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)
             if not chunk:
                 break
-            if self._t_first is None and b'"content"' in chunk:
+            if self._t_first is None and (b'"content"' in chunk or b'"text"' in chunk or b'"reasoning_content"' in chunk):
                 self._t_first = time.time()
+            if self._log is not None and b'"finish_reason"' in chunk:
+                m = re.search(rb'"finish_reason"\s*:\s*"(\w+)"', chunk)
+                if m:
+                    self._log["finish"] = m.group(1).decode()
             self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
             self.wfile.flush()
             buf = (buf + chunk)[-16384:]
-            if b'"timings"' in chunk or b'"usage"' in chunk:
+            if b'"timings"' in chunk or b'"usage"' in chunk or b'"error"' in chunk:
                 for line in buf.split(b"\n"):
-                    if line.startswith(b"data: {") and (b'"timings"' in line or b'"usage"' in line):
+                    if line.startswith(b"data: {") and (b'"timings"' in line or b'"usage"' in line or b'"error"' in line):
                         self._record(line[6:])
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
@@ -711,6 +777,9 @@ class Handler(BaseHTTPRequestHandler):
             d = json.loads(data)
         except ValueError:
             return
+        if not isinstance(d, dict):
+            return
+        apilog.note_response(self._log, d, getattr(self, "_t0", None), self._t_first)
         t = d.get("timings") or {}
         if t.get("predicted_per_second"):
             ENGINE.stats["tok_s"] = round(t["predicted_per_second"], 2)
@@ -749,6 +818,8 @@ def start(host: str | None = None, port: int | None = None) -> Server:
     host = host or config.get("host")
     port = int(port or config.get("port"))
     hardware.quiet_error_dialogs()
+    # another app reaching the API for the first time (or after a quiet spell): a line in the window's feed
+    apilog.on_connect = lambda text, c: ENGINE.event("connect", text)
     srv = Server((host, port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True, name="talos-http").start()
     if config.get("server_autostart"):
