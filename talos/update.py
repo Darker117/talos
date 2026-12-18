@@ -413,7 +413,7 @@ def install_linux(wheel: Path, relaunch: bool = True, wait_pid: int | None = Non
         f"i=0; while kill -0 {int(wait_pid or os.getpid())} 2>/dev/null && [ $i -lt 240 ]; do sleep 0.5; i=$((i+1)); done",
         "sleep 1",
         f"if env {env} {q(str(uv))} pip install --quiet --python {q(str(py))} --reinstall-package talos {q(str(wheel))} >> {q(str(log))} 2>&1; then",
-        f"  {q(str(py))} -c {q(record)} {q(str(root / 'talos-install.json'))} >> {q(str(log))} 2>&1",
+        f"  {q(str(py))} -I -c {q(record)} {q(str(root / 'talos-install.json'))} >> {q(str(log))} 2>&1",
         "else",
         f"  command -v notify-send >/dev/null && notify-send -a Talos 'Talos update failed' 'Details: {log}'",
         "fi",

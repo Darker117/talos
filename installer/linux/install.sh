@@ -120,7 +120,7 @@ fi
 if [ -z "$WHEEL" ]; then
     step "Downloading Talos ($CHANNEL)"
     [ "$CHANNEL" = main ] || [ -n "$TOKEN" ] || die "the dev channel is private: sign in with  gh auth login  (or set GH_TOKEN) and run this again"
-    WHEEL=$(TALOS_TOKEN="$TOKEN" "$PY" - "$CHANNEL" "$TMP" <<'PY'
+    WHEEL=$(TALOS_TOKEN="$TOKEN" "$PY" -I - "$CHANNEL" "$TMP" <<'PY'
 import hashlib, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 chan, tmp = sys.argv[1], sys.argv[2]
 repo = "Darker117/talos" if chan == "main" else "Darker117/talos-dev"
@@ -166,8 +166,9 @@ fi
 [ -f "$WHEEL" ] || die "no such file: $WHEEL"
 step "Installing Talos"
 "$UV" pip install --quiet --python "$PY" --reinstall-package talos "$WHEEL" || die "installing Talos failed"
-VERSION=$("$PY" -c "from talos.update import build_info; print(build_info()['version'])")
-PKG=$("$PY" -c "import os, talos; print(os.path.dirname(talos.__file__))")
+# -I: never import a talos/ folder (or anything else) from the directory this script was started in
+VERSION=$("$PY" -I -c "from talos.update import build_info; print(build_info()['version'])")
+PKG=$("$PY" -I -c "import os, talos; print(os.path.dirname(talos.__file__))")
 ok "Talos $VERSION"
 
 # ------------------------------------------------------------------ 4. launchers, menu, icon, .gguf

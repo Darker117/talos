@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -327,6 +328,14 @@ class LinuxPackage(unittest.TestCase):
         self.assertIn("kill -0 4242", text)
         self.assertIn("--reinstall-package talos", text)
         self.assertIn(str(root / "venv" / "bin" / "talos"), text.splitlines()[-1])   # starts the window again
+        self.assertRegex(text, r"python'? -I -c ")          # records the version without importing from the cwd
+
+    def test_install_sh_python_is_isolated(self):
+        # run from a Talos checkout, plain `python -c "import talos"` would load the checkout, not the install
+        sh = (Path(__file__).resolve().parents[1] / "installer" / "linux" / "install.sh").read_text(encoding="utf-8")
+        calls = re.findall(r'(?<!--python )"\$PY" +(-[^\s)]+)', sh)      # "$PY" run as a program
+        self.assertEqual(calls.count("-I"), 3)
+        self.assertEqual([c for c in calls if c not in ("-I", "--version")], [])
 
 
 if __name__ == "__main__":
