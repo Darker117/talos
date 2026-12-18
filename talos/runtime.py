@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -15,10 +16,12 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import backend, config, gguf, hardware, models, paths, planner, vllm_engine, loadopts
 from .hardware import GB
+
+OS_NAME = "Windows" if sys.platform == "win32" else "Linux" if sys.platform.startswith("linux") else "The system"
 
 # Engine log lines that would hold what people typed or got back: request and response bodies, formatted
 # prompts and token text, which llama.cpp prints at debug level and older vLLM at info level. Talos's logs
@@ -55,6 +58,8 @@ OOM = re.compile(r"out of memory|failed to allocate|ErrorOutOfDeviceMemory|cudaM
 
 # What went wrong, read from the backend log, so Talos can pick a fix (see Engine._repair).
 DIAG = [
+    # Linux: a system library the engine links against isn't installed (libgomp.so.1 on minimal installs)
+    ("syslib", re.compile(r"error while loading shared libraries: (\S+?):", re.I)),
     # one GPU buffer bigger than the driver allows (AMD's Windows Vulkan driver: 2 GiB), e.g. the MoE cache
     ("buffer_limit", re.compile(r"exceeds device buffer size limit|failed to allocate buffer for MoE cache", re.I)),
     ("vision", re.compile(r"failed to load (?:the )?(?:multimodal|mmproj|vision)|clip_init: failed|"
@@ -95,7 +100,7 @@ def diagnose(lines: list[str], exit_code: int | None, oom: bool) -> tuple[str, s
         for line in reversed(tail):
             m = rx.search(line)
             if m:
-                if kind == "flag":
+                if kind in ("flag", "syslib"):
                     return kind, next((g for g in m.groups() if g), "")
                 return kind, line.strip()[:200]
     if oom:
@@ -202,9 +207,98 @@ class _Job:
                 ctypes.windll.kernel32.AssignProcessToJobObject(self.handle, int(proc._handle))  # noqa: SLF001
             except Exception:
                 pass
+        elif sys.platform != "win32":
+            # Linux/macOS have no job objects: Talos stops its engines on exit, and writes down what it
+            # started so that a crashed Talos's leftovers are stopped the next time it starts (reap_orphans).
+            self.procs.append(proc)
+            self._save()
+
+    procs: list[subprocess.Popen] = []
+
+    def _save(self) -> None:
+        self.procs[:] = [p for p in self.procs if p.poll() is None]
+        try:
+            _engines_file().write_text(json.dumps({"parent": os.getpid(), "pids": [p.pid for p in self.procs]}),
+                                       encoding="utf-8")
+        except OSError:
+            pass
+
+    def stop_all(self) -> None:
+        for p in list(self.procs):
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(8)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                except OSError:
+                    pass
+        self.procs.clear()
+        try:
+            _engines_file().unlink()
+        except OSError:
+            pass
+
+
+def _engines_file() -> Path:
+    return paths.app_dir() / "engines.json"
+
+
+def reap_orphans() -> list[int]:
+    """Linux/macOS: stop llama-server or vLLM processes a previous Talos started and left behind when it
+    crashed or was killed (on Windows the job object does this). Returns the pids that were stopped."""
+    if sys.platform == "win32":
+        return []
+    try:
+        rec = json.loads(_engines_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    parent = int(rec.get("parent") or 0)
+    if parent and parent != os.getpid() and Path(f"/proc/{parent}").exists():
+        cmd = Path(f"/proc/{parent}/cmdline").read_bytes().replace(b"\0", b" ") if Path(f"/proc/{parent}/cmdline").exists() else b""
+        if b"talos" in cmd.lower():
+            return []  # that Talos is still running: its engines are its own business
+    stopped = []
+    for pid in rec.get("pids") or []:
+        try:
+            cmd = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").lower()
+        except OSError:
+            continue
+        if b"llama-server" in cmd or b"vllm" in cmd:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+                stopped.append(int(pid))
+            except OSError:
+                pass
+    try:
+        _engines_file().unlink()
+    except OSError:
+        pass
+    return stopped
 
 
 _JOB = _Job()
+if sys.platform != "win32":
+    atexit.register(_JOB.stop_all)
+
+
+def exit_cleanly_on_signals() -> None:
+    """Linux/macOS: `kill`, a closed terminal or a logout (SIGTERM, SIGHUP) end Talos the normal way, so the
+    engines it started stop with it. Python's default for those signals skips the exit handlers."""
+    if sys.platform == "win32" or threading.current_thread() is not threading.main_thread():
+        return
+
+    def _bye(signum, _frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            if signal.getsignal(sig) in (signal.SIG_DFL, None):
+                signal.signal(sig, _bye)
+        except (OSError, ValueError):
+            pass
+
+
+exit_cleanly_on_signals()
 
 
 def _calibration_file() -> Path:
@@ -253,6 +347,26 @@ def vision_projector(model: dict[str, Any], overrides: dict[str, Any] | None = N
     if not mm or not (config.get("vision") if want is None else want):
         return None
     return mm if Path(mm).exists() else None
+
+
+def gtt_warning(plan: planner.Plan, hw: hardware.Hardware, mmproj_bytes: int = 0) -> str:
+    """Linux, AMD iGPU without a big carve-out (Ryzen AI Max set to 512 MB in the BIOS, say): the GPU reaches
+    RAM through GTT, which the kernel caps (by default at about half of RAM). Say how to raise it when this
+    load wants more GPU memory than the cap and the machine has the RAM for it."""
+    if not sys.platform.startswith("linux") or not plan.ngl:
+        return ""
+    g = next((x for x in hw.gpus if x.integrated and x.vendor == "amd" and x.gtt and x.dedicated < 2 * GB), None)
+    if not g:
+        return ""
+    gpu = plan.tiers.get("vram", 0) + plan.kv_bytes + plan.compute_bytes + mmproj_bytes
+    room = max(0, hw.ram_total - 8 * GB)
+    if g.gtt >= room * 0.9 or plan.tiers.get("ram", 0) + plan.tiers.get("ssd", 0) < 2 * GB and gpu < g.gtt:
+        return ""
+    gib = int(room // GB)
+    return (f"Linux lets the {g.name} use {g.gtt / GB:.0f} GB of RAM; this machine could give it about {gib} GB, "
+            f"which keeps more of the model on the GPU. To raise it, add the kernel options "
+            f"ttm.pages_limit={gib * 262144} amdgpu.gttsize={gib * 1024} (in GRUB_CMDLINE_LINUX_DEFAULT, then "
+            f"sudo update-grub and restart), or set a larger UMA frame buffer in the BIOS.")
 
 
 def commit_warning(plan: planner.Plan, hw: hardware.Hardware, mmproj_bytes: int = 0) -> str:
@@ -364,6 +478,11 @@ class Engine:
     # ----------------------------------------------------------------- events
     def event(self, kind: str, text: str) -> None:
         self.events.append({"t": time.time(), "kind": kind, "text": text})
+        for hook in EVENT_HOOKS:  # desktop notifications on Linux
+            try:
+                hook(kind, text)
+            except Exception:
+                pass
 
     # ----------------------------------------------------------------- load steps
     def _steps_reset(self) -> None:
@@ -381,6 +500,9 @@ class Engine:
                     for prev in self.steps[:i]:  # everything before an active step is finished
                         if prev["state"] in ("pending", "active"):
                             prev["state"], prev["progress"] = "done", None
+                            m = re.match(r"[\d.]+ / ([\d.]+ GB)$", prev.get("detail") or "")
+                            if m:   # weights: done means all of it (page-cache hits never show as reads)
+                                prev["detail"] = m.group(1)
                     st.setdefault("t0", time.time())
                 if state in ("done", "error", "skipped"):
                     st["t1"] = time.time()
@@ -500,8 +622,12 @@ class Engine:
         info = vllm_engine.detect()
         launcher = o.get("launcher") or info["launcher"]
         if not launcher:
-            raise RuntimeError("vLLM is not available. Install it in WSL2 (`pip install vllm`), start Docker "
-                               "Desktop, or set an external vLLM URL in Settings > Serving.")
+            if sys.platform == "win32":
+                hint = ("Set it up from Settings > Serving > Set up vLLM (it installs into WSL2), start Docker "
+                        "Desktop, or set an external vLLM URL.")
+            else:
+                hint = "Set it up from Settings > Serving > Set up vLLM, or set an external vLLM URL."
+            raise RuntimeError("vLLM isn't set up yet. " + hint)
         if launcher != "external" and not vllm_engine.is_repo_id(model) and not Path(model).exists():
             raise ValueError("give a Hugging Face repo id (owner/name) or a local model folder")
         self.unload()
@@ -515,11 +641,17 @@ class Engine:
             self.model = {"id": model, "name": model.rsplit("/", 1)[-1], "repo": model, "engine": "vllm"}
             self.load_started, self.loaded_at = time.time(), None
             self.stats = {"tok_s": None, "prompt_tok_s": None, "ctx_used": 0, "draft_accept": None}
+            self.backend_key = None
         threading.Thread(target=self._vllm_worker, args=(gen, model, ctx, users, launcher),
                          daemon=True, name="talos-vllm").start()
 
     def _vllm_worker(self, gen: int, model: str, ctx: int, users: int, launcher: str) -> None:
-        import os
+        try:
+            self._vllm_run(gen, model, ctx, users, launcher)
+        except Exception as e:  # never leave the window on "loading"
+            self._fail(gen, f"vLLM couldn't start: {type(e).__name__}: {e}")
+
+    def _vllm_run(self, gen: int, model: str, ctx: int, users: int, launcher: str, retried: bool = False) -> None:
         if launcher == "external":
             url = (config.get("vllm_url") or "").rstrip("/")
             parsed = re.match(r"^https?://([^/:]+)(?::(\d+))?", url)
@@ -545,26 +677,39 @@ class Engine:
                 {"ctx": ctx, "users": users, "tp": 1, "cpu_offload_gb": 0, "problems": [], "ok": True}
         except Exception as e:
             return self._fail(gen, f"could not plan {model}: {e}")
+        if launcher == "managed":
+            st = vllm_engine.managed_status() or {}
+            if st.get("target") == "cpu":
+                vp["cpu"] = True
         self.vplan = vp
+        self.commit_warn = ""
+        if sys.platform == "win32" and (launcher == "wsl" or (launcher == "managed" and vllm_engine.Place().wsl)):
+            self.commit_warn = vllm_engine.wsl_commit_warning(vp)
+            if self.commit_warn:
+                vp.setdefault("problems", []).append(self.commit_warn)
         for p in vp.get("problems", []):
             self.event("plan", p)
         if not vp.get("ok", True):
             return self._fail(gen, vp["problems"][0] if vp.get("problems") else "this model does not fit for vLLM")
         port = _free_port()
-        cmd = vllm_engine.build_command(launcher, model, port, vp)
-        env = dict(os.environ)
+        key = secrets.token_urlsafe(24)   # only Talos can reach the vLLM it started (it may listen beyond loopback)
+        env = dict(os.environ, VLLM_API_KEY=key)
         if config.get("hf_token"):
             env["HF_TOKEN"] = config.get("hf_token")
-            env["WSLENV"] = (env.get("WSLENV", "") + ":HF_TOKEN/u").lstrip(":")
+        env = vllm_engine.run_env(launcher, env, vp)
+        cmd = vllm_engine.build_command(launcher, model, port, vp, env)
         self.logs.append("$ " + subprocess.list2cmdline(cmd))
         with self.lock:
             if gen != self._gen:
                 return
-            self.args, self.port, self.upstream = cmd, port, ("127.0.0.1", port)
-            self.phase = "starting vLLM (downloads weights on first run)"
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                creationflags=hardware.NO_WINDOW, text=True, encoding="utf-8", errors="replace",
-                                bufsize=1, env=env)
+            self.args, self.port, self.upstream, self.backend_key = cmd, port, ("127.0.0.1", port), key
+            self.phase = "starting vLLM (the first start downloads the weights)"
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    creationflags=hardware.NO_WINDOW, text=True, encoding="utf-8", errors="replace",
+                                    bufsize=1, env=env)
+        except OSError as e:
+            return self._fail(gen, f"{OS_NAME} could not start vLLM ({cmd[0]}): {e.strerror or e}")
         _JOB.add(proc)
         with self.lock:
             self.proc = proc
@@ -576,19 +721,22 @@ class Engine:
                 if line is None:
                     continue
                 self.logs.append(line)
-                low = line.lower()
-                if "loading weights" in low or "loading model" in low:
-                    self.phase = "loading weights"
-                elif "cuda graph" in low or "capturing" in low:
-                    self.phase = "capturing CUDA graphs"
-                elif "downloading" in low:
-                    self.phase = "downloading weights"
+                ph = vllm_engine.phase_of(line)
+                if ph and gen == self._gen and self.state == "loading":
+                    self.phase = ph
 
         threading.Thread(target=reader, daemon=True).start()
         while gen == self._gen:
             if proc.poll() is not None:
-                tail = "\n".join(list(self.logs)[-12:])
-                return self._fail(gen, f"vLLM exited while starting\n{tail}")
+                time.sleep(0.3)   # the reader thread catches up with the last lines
+                m = re.search(r"derived max_model_len \((?:\w+=)?(\d+)", "\n".join(list(self.logs)[-80:]))
+                if m and not retried and int(m.group(1)) < vp["ctx"]:
+                    fixed = (f"this model supports at most {int(m.group(1)):,} tokens of context, so Talos started "
+                             f"vLLM again with that")
+                    self.event("repair", fixed)
+                    self.fixes.append(fixed)
+                    return self._vllm_run(gen, model, int(m.group(1)), users, launcher, retried=True)
+                return self._fail(gen, self._vllm_failure(proc.returncode))
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
                     if r.status == 200:
@@ -600,7 +748,39 @@ class Engine:
             return
         with self.lock:
             self.state, self.phase, self.loaded_at = "ready", "ready", time.time()
-        self.event("ready", f"vLLM serving {model} for up to {users} concurrent request(s)")
+        seqs = int(config.get("vllm_max_seqs") or 0)
+        self.event("ready", f"vLLM serving {model} · {vp['ctx']:,}-token context · "
+                            + (f"up to {seqs} requests at once" if seqs else "batches every request that fits"))
+
+    def _vllm_failure(self, code: int | None) -> str:
+        tail = [l for l in list(self.logs)[-60:] if l.strip()]
+        text = "\n".join(tail)
+        why = ""
+        lib = backend.MISSING_LIB.search("\n".join(self.logs))
+        if re.search(r"ERROR_NETNAME_DELETED|network name is no longer available|Wsl/Service/", text):
+            why = ("Windows shut down WSL's virtual machine while vLLM was starting. That happens when Windows runs out "
+                   "of memory (RAM + page file). " + (self.commit_warn or "Close other apps or make the page file bigger, then try again."))
+        elif re.search(r"InvalidCxxCompiler|No working C\+\+ compiler", text):
+            why = vllm_engine.missing_lib_message("g++").replace(
+                "a system library", "a C++ compiler (vLLM builds its CPU kernels when it starts), which")
+        elif lib:
+            why = vllm_engine.missing_lib_message(lib.group(1)) if self.launcher == "managed" else \
+                f"vLLM needs {lib.group(1)}, a system library that isn't installed: {backend.install_hint([lib.group(1)]) or 'install it'}."
+        elif re.search(r"(?i)out of memory|OutOfMemoryError|CUDA error: out of memory|HIP out of memory", text):
+            why = ("The GPU ran out of memory. Lower the context length or concurrent users, turn on the FP8 KV "
+                   "cache, or use the llama.cpp engine for models bigger than the GPU.")
+        elif re.search(r"(?i)No available memory for the cache blocks|max_model_len.*(larger|greater) than", text):
+            why = "The model fits, but not with this context length: lower it (Settings > Context) and try again."
+        elif re.search(r"(?i)401|403|gated repo|access to model .* is restricted", text):
+            why = "Hugging Face refused the download: this model is gated. Accept its license on huggingface.co and add your HF token in Settings."
+        elif re.search(r"(?i)not supported|unsupported .*architecture|is not a supported", text):
+            why = "This vLLM can't run this model's architecture; update vLLM (Set up vLLM again) or use llama.cpp."
+        elif re.search(r"(?i)trust_remote_code|trust-remote-code", text):
+            why = "The model ships its own code: turn on 'Trust remote code' in Settings if you trust this repo."
+        elif re.search(r"(?i)address already in use", text):
+            why = "The port was taken; try again."
+        last = "\n".join(tail[-8:])
+        return (f"vLLM stopped while starting (exit code {code}). {why}\n{last}").strip()
 
     # ----------------------------------------------------------------- worker
     def _load_guard(self, gen: int, model: dict[str, Any], overrides: dict[str, Any], exe: str) -> None:
@@ -639,9 +819,9 @@ class Engine:
             try:
                 caps, help_text = backend.capabilities(exe)
             except (OSError, subprocess.SubprocessError) as e:  # the engine program itself won't run
-                self.logs.append(f"Windows could not start {Path(exe).name}: {getattr(e, 'strerror', None) or e}")
+                self.logs.append(f"{OS_NAME} could not start {Path(exe).name}: {getattr(e, 'strerror', None) or e}")
                 self.exit_code = NO_START
-                self._step("engine", "error", "Windows could not start this engine program")
+                self._step("engine", "error", f"{OS_NAME} could not start this engine program")
                 last = diagnose(list(self.logs), self.exit_code, False)
                 fix = self._repair(last[0], last[1], exe, overrides, tried, drop, bad_exes, ooms)
                 if fix is None:
@@ -687,7 +867,8 @@ class Engine:
                 where += f" · SSD {t['ssd'] / GB:.1f} GB"
             self._step("plan", "done", f"{plan.verdict} · {where} · ~{plan.estimate['tok_s']} tok/s")
             if attempt == 0:
-                cw = commit_warning(plan, backend.probe_hardware(), Path(mm).stat().st_size if mm else 0)
+                hw_now, mm_bytes = backend.probe_hardware(), Path(mm).stat().st_size if mm else 0
+                cw = commit_warning(plan, hw_now, mm_bytes) or gtt_warning(plan, hw_now, mm_bytes)
                 if cw:
                     plan.warnings.append(cw)
                     self.commit_warn = cw
@@ -728,6 +909,10 @@ class Engine:
         }.get(kind, "the engine stopped while loading.")
         if kind in ("oom", "host_ram", "buffer_limit") and self.commit_warn:
             why += " " + self.commit_warn
+        if kind == "syslib":
+            hint = backend.install_hint([detail])
+            why = (f"this PC is missing {detail}, a system library the engine needs. "
+                   + (f"Install it with:  {hint}  and load again." if hint else "Install it with your package manager and load again."))
         tried_txt = (" Talos tried: " + "; ".join(self.fixes) + ".") if self.fixes else ""
         tail = "\n".join(list(self.logs)[-12:])
         self._fail(gen, f"Couldn't load {model['name']}: {why}{tried_txt}\n{tail}")
@@ -811,6 +996,10 @@ class Engine:
             if st.get("error") or not new:
                 return None
             return f"this model needs a newer engine: updated llama.cpp to {new['version']} ({new['variant']})", new["exe"], 1.0
+        if kind == "syslib":
+            if not backend.GPU_RUNTIME_LIB.match(detail):
+                return None   # every build needs it (libgomp, libstdc++): only the user can install it
+            kind = "gpu"      # a GPU runtime that isn't installed (ROCm, CUDA, oneAPI): another build may work
         if kind in ("gpu", "dll", "crash"):
             bad_exes.add(exe)
             other = backend.active(exclude=bad_exes)
@@ -867,9 +1056,9 @@ class Engine:
                                     errors="replace", bufsize=1)
         except OSError as e:  # missing, damaged, or blocked by antivirus: self-repair swaps or reinstalls it
             log_file.close()
-            self.logs.append(f"Windows could not start {Path(exe).name}: {e.strerror or e}")
+            self.logs.append(f"{OS_NAME} could not start {Path(exe).name}: {e.strerror or e}")
             self.exit_code = NO_START
-            self._step("start", "error", "Windows could not start the engine program")
+            self._step("start", "error", f"{OS_NAME} could not start the engine program")
             return False, False
         _JOB.add(proc)
         with self.lock:
@@ -878,6 +1067,8 @@ class Engine:
         oom = [False]
         # bytes the GPU part needs from disk: the plan's VRAM minus the (empty at start) MoE cache
         need = max(1, (plan.tiers["vram"] - plan.moe_cache_mib * 1024 ** 2) if plan else 1)
+        if plan and need < 64 * 1024 ** 2:
+            need = max(1, int(plan.tiers.get("ram", 0)))   # no GPU part (CPU only): the weights read into RAM
         base = [0, 0, 0]   # process bytes and disk bytes at the baseline, and 1 once the copy began
         t_start = time.time()
         self._upload_at = 0.0
@@ -1035,4 +1226,5 @@ class Engine:
         self.event("error", msg.splitlines()[0])
 
 
+EVENT_HOOKS: list[Callable[[str, str], None]] = []
 ENGINE = Engine()

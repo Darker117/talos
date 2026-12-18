@@ -1,0 +1,28 @@
+# Lets a git checkout install with any Python tool (pip install . / uv tool install .).
+# Releases are built by tools/build_wheel.py (no build tools needed); both give the same wheel.
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "talos"
+dynamic = ["version"]
+description = "Run giant mixture-of-experts LLMs on the hardware you have (llama.cpp and vLLM)"
+requires-python = ">=3.11"
+license = { file = "LICENSE.md" }
+dependencies = ["rich>=14", "prompt_toolkit>=3.0.40"]
+
+[project.scripts]
+talos-cli = "talos.cli:main"
+
+[project.gui-scripts]
+talos = "talos.desktop:main"
+
+[tool.setuptools]
+packages = ["talos"]
+
+[tool.setuptools.dynamic]
+version = { attr = "talos.__version__" }
+
+[tool.setuptools.package-data]
+talos = ["web/*", "_build.json"]

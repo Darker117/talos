@@ -4,7 +4,7 @@ Run big AI models on your own PC. About 5 minutes, plus the time a model takes t
 
 ## What you need
 
-- Windows 10 or 11 (64-bit).
+- Windows 10 or 11 (64-bit), or Linux (any distro, 64-bit Intel/AMD or ARM).
 - A graphics card helps a lot: **NVIDIA**, **AMD** or **Intel** all work. No graphics card also works, just slower.
 - Disk space for models. The starter model is 0.8 GB; big models are 20 to 400 GB. An NVMe SSD makes giant models much faster.
 - Internet to download models. After that, Talos works offline.
@@ -15,6 +15,16 @@ Run big AI models on your own PC. About 5 minutes, plus the time a model takes t
 2. If Windows says **"Windows protected your PC"**: click **More info**, then **Run anyway**. Windows shows this for new apps that aren't code-signed yet.
 3. Click **Next**, then **Install**. You don't need to be an administrator. Tick **Add talos-cli to PATH** if you want Talos in any terminal.
 4. Leave **Launch Talos** ticked and click **Finish**.
+
+### On Linux
+
+Open a terminal and paste:
+
+```sh
+curl -fsSL https://github.com/Darker117/talos/releases/latest/download/install.sh | sh
+```
+
+No `sudo`. When it's done, open **Talos** from your app menu or type `talos`. The installer ends with a short check of your PC; if it says something is missing (for example the Vulkan loader for AMD or Intel graphics), it prints the one command that installs it for your distro. On Hyprland, run `talos-cli hyprland` once for window rules, keys and a Waybar module.
 
 ## 2. First start
 
@@ -120,6 +130,8 @@ If LM Studio is already using port 1234, Talos uses 1235 and tells you. Models l
 
 When an app connects, Talos shows a line like **⇄ Open WebUI connected from this PC**. F8 lists the connected apps and a log of their requests: which model, whether it worked, how many tokens and how fast. The log never contains what was asked or answered.
 
+**Sharing with other people:** press **F9** (or type `/users`) to see everyone using Talos and what each is running right now. Under *Give someone their own key*, type their name and click **Create key**: copy the key and send it to them with the address from F8. Their requests then show under their name, and **turn off** locks just them out. The **Resources** tab shows where your GPU, RAM and disk go, and how much of the memory each person's conversation takes.
+
 ## The terminal version
 
 Start menu → **Talos Terminal**, or run `talos-cli` in any terminal if you ticked "Add to PATH". Everything above works there too: paste a link at the `❯` prompt, `/get`, `/doctor`, `/guide`.
@@ -164,6 +176,8 @@ Talos fixes most problems by itself while it loads, and shows each fix as a **�
 | A model file is damaged | Finds the broken file, downloads just that file again, then loads. |
 | The graphics card check is slow, or the engine build can't list your GPU | Keeps the window working while it looks ("looking for GPUs…"), shows the card as soon as Windows or nvidia-smi names it, and asks the engine build again only every 10 minutes. |
 | An engine build is missing a file and would show an error box | Talos turns those boxes off for the engine, so it fails fast and Talos reads the error instead of waiting on a window you can't see. |
+| Linux: the system is missing a library the engine needs (often `libgomp.so.1` on minimal installs) | Says which one, and the exact command for your distro (for example `sudo apt install libgomp1`). The installer and `/doctor` check for it too. |
+| vLLM won't start | Explains why in plain words (not enough GPU memory, context too long, a gated model, an architecture vLLM doesn't support yet) instead of a wall of log. |
 
 Still stuck? Type `/doctor` in the message box. It checks the engine, graphics card, disk space, downloads, model files and internet, and fixes what it can. If something needs you, it says so in plain words. The usual ones:
 
@@ -176,3 +190,5 @@ For the technical details, `/logs` shows the engine's log.
 ## Uninstall
 
 Windows Settings → Apps → Installed apps → **Talos** → Uninstall. Talos asks whether to also delete your downloaded models and chats; choose **No** to keep them for a later reinstall. Models you saved in another folder are never touched.
+
+On Linux: `~/.local/share/talos-app/uninstall.sh`. It removes Talos, its menu entries and its private Python, and keeps your models and settings in `~/.local/share/talos` (delete that folder yourself if you want them gone).

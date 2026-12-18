@@ -14,6 +14,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -23,8 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from . import (RELEASE_DATE, __version__, apilog, backend, catalog, config, finder, gguf, hardware, hub, models, net, loadopts, paths,
-               planner, update, vllm_engine)
+from . import (RELEASE_DATE, __version__, apilog, backend, catalog, config, finder, gguf, hardware, hub, models, monitor, net,
+               loadopts, paths, planner, update, vllm_engine)
 from .downloads import DownloadManager
 from .runtime import ENGINE, plan_options
 
@@ -180,6 +181,68 @@ def api_vllm(h, q, body):
     return _vllm_cache["data"]
 
 
+@route("GET", "/api/vllm/setup")
+def api_vllm_setup_status(h, q, body):
+    return vllm_engine.setup_status()
+
+
+@route("POST", "/api/vllm/setup")
+def api_vllm_setup(h, q, body):
+    if body.get("action") == "remove":
+        try:
+            vllm_engine.remove_managed()
+        except RuntimeError as e:
+            raise HTTPError(409, str(e))
+        _vllm_cache["data"] = None
+        return vllm_engine.setup_status()
+    target = body.get("target") or None
+    if target and target not in vllm_engine.TARGETS:
+        raise HTTPError(400, "unknown vLLM build")
+    _vllm_cache["data"] = None
+    return vllm_engine.start_setup(target)
+
+
+# ----------------------------------------------------------------- monitor: users and resources
+@route("GET", "/api/monitor")
+def api_monitor(h, q, body):
+    what = q.get("what", "all")
+    out: dict[str, Any] = {"t": time.time()}
+    if what in ("all", "users"):
+        out["users"] = monitor.users(ENGINE)
+    if what in ("all", "resources"):
+        out["resources"] = monitor.resources(ENGINE)
+    return out
+
+
+@route("GET", "/api/waybar")
+def api_waybar(h, q, body):
+    return monitor.waybar(ENGINE)
+
+
+@route("GET", "/api/users")
+def api_users(h, q, body):
+    return {"users": apilog.list_users(), "auth": bool(config.get("server_auth"))}
+
+
+@route("POST", "/api/users")
+def api_users_change(h, q, body):
+    action = body.get("action")
+    try:
+        if action == "create":
+            rec, key = apilog.create_user(str(body.get("name") or ""))
+            if body.get("require", True) and not config.get("server_auth"):
+                # a personal key only means something when the server asks for one
+                config.update({"server_auth": True, "server_key": config.get("server_key") or _apiserver().new_key()})
+            return {"user": rec, "key": key, "users": apilog.list_users(), "auth": bool(config.get("server_auth"))}
+        if action in ("enable", "disable", "delete", "rename"):
+            apilog.set_user(str(body.get("id") or ""), enabled={"enable": True, "disable": False}.get(action),
+                            delete=action == "delete", name=body.get("name") if action == "rename" else None)
+            return {"users": apilog.list_users(), "auth": bool(config.get("server_auth"))}
+    except ValueError as e:
+        raise HTTPError(400, str(e))
+    raise HTTPError(400, "action must be create, enable, disable, rename or delete")
+
+
 @route("POST", "/api/vllm/plan")
 def api_vllm_plan(h, q, body):
     repo = body.get("repo", "")
@@ -240,9 +303,26 @@ def api_model_reveal(h, q, body):
     m = models.find(body.get("id", ""))
     if not m:
         raise HTTPError(404, "model not found")
+    import subprocess
+    path = os.path.normpath(m["path"])
     if sys.platform == "win32":
-        import subprocess
-        subprocess.Popen(["explorer.exe", "/select,", os.path.normpath(m["path"])])
+        subprocess.Popen(["explorer.exe", "/select,", path])
+    elif sys.platform.startswith("linux"):
+        # the file manager's "show this file" over D-Bus (Nautilus, Dolphin, Nemo...), else open its folder
+        uri = Path(path).as_uri()
+        gdbus = shutil.which("gdbus")
+        try:
+            if not gdbus or subprocess.run(
+                    [gdbus, "call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path",
+                     "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems",
+                     f"['{uri}']", ""], capture_output=True, timeout=5).returncode != 0:
+                opener = shutil.which("xdg-open")
+                if not opener:
+                    raise HTTPError(400, f"no file manager found; the file is at {path}")
+                subprocess.Popen([opener, str(Path(path).parent)], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        except (OSError, subprocess.SubprocessError):
+            raise HTTPError(400, f"couldn't open the file manager; the file is at {path}") from None
     return {"ok": True}
 
 
@@ -516,6 +596,7 @@ def api_settings(h, q, body):
 @route("POST", "/api/settings")
 def api_settings_set(h, q, body):
     changes = dict(body)
+    changes.pop("server_users", None)  # changed through /api/users only
     if "hf_token" in changes and str(changes["hf_token"]).startswith("hf_…"):
         changes.pop("hf_token")  # masked value echoed back unchanged
     if "github_token" in changes:
@@ -709,6 +790,8 @@ class Handler(BaseHTTPRequestHandler):
                 apilog.note_body(self._log, json.loads(body))
             except ValueError:
                 pass
+        if body and self._log is not None:
+            apilog.note_size(self._log, len(body))
         if body and (path.startswith("/v1/chat/completions") or path.startswith("/v1/completions")):
             try:
                 req = json.loads(body)
@@ -726,8 +809,8 @@ class Handler(BaseHTTPRequestHandler):
         self._t0 = time.time()
         self._t_first = None
         headers = {"Content-Type": self.headers.get("Content-Type", "application/json")}
-        if ENGINE.kind == "llamacpp" and ENGINE.backend_key:
-            headers["Authorization"] = f"Bearer {ENGINE.backend_key}"
+        if ENGINE.backend_key and (ENGINE.kind == "llamacpp" or ENGINE.launcher != "external"):
+            headers["Authorization"] = f"Bearer {ENGINE.backend_key}"  # the key Talos gave the engine it started
         if body is not None:
             headers["Content-Length"] = str(len(body))
         try:
@@ -764,6 +847,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._log["finish"] = m.group(1).decode()
             self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
             self.wfile.flush()
+            if self._log is not None:  # one streamed chunk per token: the live count in Monitor > Users
+                apilog.progress(self._log, chunk.count(b'"delta"') or chunk.count(b'"text"'))
             buf = (buf + chunk)[-16384:]
             if b'"timings"' in chunk or b'"usage"' in chunk or b'"error"' in chunk:
                 for line in buf.split(b"\n"):
@@ -818,6 +903,15 @@ def start(host: str | None = None, port: int | None = None) -> Server:
     host = host or config.get("host")
     port = int(port or config.get("port"))
     hardware.quiet_error_dialogs()
+    try:
+        from .runtime import reap_orphans
+        reap_orphans()  # Linux: engines a crashed Talos left running
+    except Exception:
+        pass
+    if sys.platform.startswith("linux"):
+        from . import linuxdesk, runtime as _rt
+        if linuxdesk.on_engine_event not in _rt.EVENT_HOOKS:
+            _rt.EVENT_HOOKS.append(linuxdesk.on_engine_event)  # notify-send: mako, dunst, swaync...
     # another app reaching the API for the first time (or after a quiet spell): a line in the window's feed
     apilog.on_connect = lambda text, c: ENGINE.event("connect", text)
     srv = Server((host, port), Handler)

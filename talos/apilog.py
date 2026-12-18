@@ -7,14 +7,20 @@ token counts; their text is never stored, shown or written to disk. Error messag
 before anything quoted, so a parse error can't carry a piece of a prompt into the log.
 
 Talos's own window and terminal mark their requests (X-Talos-Client) and are left out.
+
+People can get their own API key for the local server ("named users"): requests that carry it are shown under
+that person's name. Only a hash of each key is kept; the key itself is shown once, when it is made.
 """
 
 from __future__ import annotations
 
 import collections
+import hashlib
+import hmac
 import itertools
 import json
 import re
+import secrets
 import threading
 import time
 from typing import Any, Callable
@@ -24,6 +30,7 @@ from . import paths
 LOG: collections.deque[dict[str, Any]] = collections.deque(maxlen=500)
 TOTALS = {"requests": 0, "tokens": 0, "prompt_tokens": 0, "errors": 0}
 CLIENTS: dict[str, dict[str, Any]] = {}
+ACTIVE: dict[int, dict[str, Any]] = {}     # requests running right now, by id
 NEW_AFTER_S = 600          # an app that comes back after 10 quiet minutes is announced again
 RECENT_S = 600             # "connected" in the status bar: seen in the last 10 minutes
 FILE_MAX = 5 * 2 ** 20     # api-requests.jsonl rolls over at 5 MB
@@ -86,6 +93,71 @@ def app_name(headers: Any) -> str:
     return _clip(first, 40) or "unknown app"
 
 
+# --------------------------------------------------------------------------- named users (API keys)
+
+def key_hash(key: str) -> str:
+    return hashlib.sha256(("talos-user-key:" + key).encode("utf-8")).hexdigest()
+
+
+def _bearer(headers: Any) -> str:
+    auth = (headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return (headers.get("x-api-key") or "").strip()
+
+
+def list_users() -> list[dict[str, Any]]:
+    from . import config
+    return [{k: v for k, v in u.items() if k != "hash"} for u in (config.get("server_users") or [])]
+
+
+def user_for(headers: Any) -> dict[str, Any] | None:
+    """The named user whose key this request carries (enabled keys only), or None."""
+    from . import config
+    key = _bearer(headers)
+    if not key.startswith("tk-"):
+        return None
+    h = key_hash(key)
+    for u in config.get("server_users") or []:
+        if u.get("enabled", True) and hmac.compare_digest(str(u.get("hash", "")), h):
+            return u
+    return None
+
+
+def create_user(name: str) -> tuple[dict[str, Any], str]:
+    """A new named user. Returns (record without the hash, key): the key is never stored or shown again."""
+    from . import config
+    name = _clip(name, 40)
+    if not name:
+        raise ValueError("give the user a name")
+    users = list(config.get("server_users") or [])
+    if any(u.get("name", "").lower() == name.lower() for u in users):
+        raise ValueError(f"there is already a user called {name}")
+    key = "tk-" + secrets.token_urlsafe(24)
+    rec = {"id": secrets.token_hex(4), "name": name, "hash": key_hash(key), "hint": f"{key[:6]}…{key[-4:]}",
+           "created": time.time(), "enabled": True}
+    config.update({"server_users": users + [rec]})
+    return {k: v for k, v in rec.items() if k != "hash"}, key
+
+
+def set_user(uid: str, enabled: bool | None = None, delete: bool = False, name: str | None = None) -> None:
+    from . import config
+    users = list(config.get("server_users") or [])
+    hit = next((u for u in users if u.get("id") == uid), None)
+    if not hit:
+        raise ValueError("no such user")
+    if delete:
+        users.remove(hit)
+    else:
+        hit = dict(hit)
+        if enabled is not None:
+            hit["enabled"] = bool(enabled)
+        if name:
+            hit["name"] = _clip(name, 40)
+        users = [hit if u.get("id") == uid else u for u in users]
+    config.update({"server_users": users})
+
+
 def safe_error(msg: Any) -> str:
     """An engine error without anything it quoted from the request."""
     text = msg.get("message") if isinstance(msg, dict) else msg
@@ -100,36 +172,86 @@ def begin(handler: Any, via: str) -> dict[str, Any] | None:
         return None
     ip = handler.client_address[0]
     app = app_name(h)
+    try:
+        user = user_for(h)
+    except Exception:
+        user = None
     path = (handler.path.split("?", 1)[0].rstrip("/") or "/")[:120]   # never the query string
     now = time.time()
     entry = {"id": next(_seq), "t": now, "client": ip, "local": ip in LOOPBACK, "app": app, "via": via,
              "method": handler.command, "path": path, "model": None, "status": None, "ms": None,
              "ttft_ms": None, "prompt_tokens": None, "tokens": None, "tok_s": None, "stream": False,
-             "finish": None, "error": None, "count": 1}
-    key = f"{ip}|{app}"
+             "finish": None, "error": None, "count": 1, "user": user["name"] if user else None,
+             "user_id": user["id"] if user else None, "live_tokens": 0, "est_prompt_tokens": None}
+    key = f"user:{user['id']}" if user else f"{ip}|{app}"
     with _lock:
         c = CLIENTS.get(key)
         fresh = c is None or now - c["last"] > NEW_AFTER_S
         if c is None:
             c = CLIENTS[key] = {"key": key, "app": app, "client": ip, "local": ip in LOOPBACK, "first": now,
-                                "last": now, "requests": 0, "tokens": 0, "active": 0, "via": [],
-                                "agent": _clip(h.get("User-Agent"), 120), "last_status": None, "last_model": None}
+                                "last": now, "requests": 0, "tokens": 0, "prompt_tokens": 0, "errors": 0,
+                                "active": 0, "via": [], "agent": _clip(h.get("User-Agent"), 120),
+                                "last_status": None, "last_model": None, "user": entry["user"],
+                                "user_id": entry["user_id"], "apps": [], "addresses": []}
         c["last"] = now
         c["active"] += 1
         c["requests"] += 1
-        if via not in c["via"]:
-            c["via"].append(via)
+        c["app"], c["client"], c["local"] = app, ip, ip in LOOPBACK
+        for field, val in (("via", via), ("apps", app), ("addresses", ip)):
+            if val not in c.setdefault(field, []):
+                c[field] = (c[field] + [val])[-6:]
         if fresh:
             c["since"] = now
         snapshot = dict(c)
-    entry["_key"] = key
+        entry["_key"] = key
+        if handler.command == "POST":
+            ACTIVE[entry["id"]] = entry
     if fresh and on_connect:
         where = "this PC" if entry["local"] else ip
+        who = f"{entry['user']} ({app})" if entry["user"] else app
         try:
-            on_connect(f"{app} connected from {where} · {via}", snapshot)
+            on_connect(f"{who} connected from {where} · {via}", snapshot)
         except Exception:
             pass
     return entry
+
+
+def note_size(entry: dict[str, Any] | None, nbytes: int) -> None:
+    """Roughly how many prompt tokens a request carries, from its size alone (about 4 bytes a token):
+    enough to show who is using how much of the KV cache before the engine reports exact counts."""
+    if entry is not None and nbytes:
+        entry["est_prompt_tokens"] = max(1, nbytes // 4)
+
+
+def progress(entry: dict[str, Any] | None, tokens: int) -> None:
+    """A streamed response sent `tokens` more tokens (one per chunk, as llama.cpp and vLLM stream)."""
+    if entry is None or tokens <= 0:
+        return
+    if not entry.get("_t_first"):
+        entry["_t_first"] = time.time()
+    entry["live_tokens"] = entry.get("live_tokens", 0) + tokens
+
+
+def _public(e: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in e.items() if not k.startswith("_")}
+
+
+def active() -> list[dict[str, Any]]:
+    """Requests running right now, with their live token count and speed."""
+    now = time.time()
+    out = []
+    with _lock:
+        items = list(ACTIVE.values())
+    for e in items:
+        d = _public(e)
+        d["running_s"] = round(now - e["t"], 1)
+        tf = e.get("_t_first")
+        n = e.get("live_tokens") or 0
+        d["live_tok_s"] = round((n - 1) / (now - tf), 1) if tf and n > 1 and now > tf else None
+        d["phase"] = "generating" if n else "reading the prompt"
+        out.append(d)
+    out.sort(key=lambda d: d["t"])
+    return out
 
 
 def note_body(entry: dict[str, Any] | None, req: Any) -> None:
@@ -181,12 +303,18 @@ def end(entry: dict[str, Any] | None, t0: float, t_first: float | None = None) -
     if t_first and entry["stream"]:
         entry["ttft_ms"] = round((t_first - t0) * 1000)
     key = entry.pop("_key", None)
+    entry.pop("_t_first", None)
+    if not entry.get("tokens") and entry.get("live_tokens"):
+        entry["tokens"] = entry["live_tokens"]
     st = entry.get("status") or 0
     with _lock:
+        ACTIVE.pop(entry["id"], None)
         c = CLIENTS.get(key)
         if c:
             c["active"] = max(0, c["active"] - 1)
             c["tokens"] += entry.get("tokens") or 0
+            c["prompt_tokens"] = c.get("prompt_tokens", 0) + (entry.get("prompt_tokens") or 0)
+            c["errors"] = c.get("errors", 0) + (1 if st >= 400 else 0)
             c["last"] = now
             c["last_status"] = st
             if entry.get("model"):
@@ -230,7 +358,8 @@ def _write(entry: dict[str, Any]) -> None:
 def clients(recent_only: bool = False) -> list[dict[str, Any]]:
     now = time.time()
     with _lock:
-        out = [dict(c, via=list(c["via"])) for c in CLIENTS.values()
+        out = [dict(c, via=list(c["via"]), apps=list(c.get("apps") or []), addresses=list(c.get("addresses") or []))
+               for c in CLIENTS.values()
                if not recent_only or c["active"] or now - c["last"] < RECENT_S]
     out.sort(key=lambda c: (-c["active"], -c["last"]))
     return out
@@ -244,7 +373,7 @@ def requests(n: int = 100) -> list[dict[str, Any]]:
 def summary() -> dict[str, Any]:
     recent = clients(recent_only=True)
     return {"apps": len(recent), "active": sum(1 for c in recent if c["active"]),
-            "names": [c["app"] for c in recent[:4]], "requests": TOTALS["requests"]}
+            "names": [c.get("user") or c["app"] for c in recent[:4]], "requests": TOTALS["requests"]}
 
 
 def clear() -> None:

@@ -160,10 +160,12 @@ class ApiHandler(server.Handler):
         self.end_headers()
 
     def _deny(self) -> tuple[int, str] | None:
-        if config.get("server_auth") and config.get("server_key"):
+        if config.get("server_auth") and (config.get("server_key") or config.get("server_users")):
+            # the shared key, or any person's own key (Server > Users): theirs puts their name on the requests
             key = config.get("server_key")
             auth = self.headers.get("Authorization", "")
-            if auth != f"Bearer {key}" and self.headers.get("x-api-key") != key:
+            shared = bool(key) and (auth == f"Bearer {key}" or self.headers.get("x-api-key") == key)
+            if not shared and not apilog.user_for(self.headers):
                 return 401, "invalid or missing API key (send Authorization: Bearer <key>)"
         if not config.get("server_lan"):
             host = (self.headers.get("Host") or "").lower()

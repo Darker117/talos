@@ -29,12 +29,12 @@ const COMMANDS = [
   ["/discover", "newest and trending MoE models"], ["/abliterated", "abliterated (uncensored) builds of the models"], ["/download", "<owner/repo> [quant] download a model"],
   ["/load", "<model> load a model (llama.cpp)"], ["/serve", "<owner/repo> serve with vLLM (multi-user)"],
   ["/unload", "stop the loaded model"], ["/plan", "[model] load settings (every option, saved per model) and memory plan"], ["/engine", "engine, plan and logs"],
-  ["/downloads", "download queue"], ["/server", "[start|stop] local API server for other apps (like LM Studio)"],
+  ["/downloads", "download queue"], ["/server", "[start|stop] local API server for other apps (like LM Studio)"], ["/monitor", "[users|resources] who is using Talos, and where memory and GPU go (F9)"],
   ["/gpu", "GPU vendor check and backends"], ["/settings", "settings"], ["/token", "add a GitHub token for the dev channel"],
   ["/logs", "backend log"], ["/new", "new chat"], ["/history", "saved chats"], ["/title", "<text> rename chat"],
   ["/retry", "regenerate last answer"], ["/undo", "remove last exchange"], ["/clear", "clear the screen"],
   ["/system", "<prompt> set system prompt for this chat"], ["/ctx", "<tokens> default context length"],
-  ["/users", "<n> concurrent users to serve"], ["/skin", "<" + SKINS.join("|") + ">"], ["/copy", "copy last answer"],
+  ["/users", "who is using Talos · /users <n>: concurrent users to serve"], ["/skin", "<" + SKINS.join("|") + ">"], ["/copy", "copy last answer"],
   ["/export", "save chat as markdown"],
 ];
 
@@ -783,6 +783,10 @@ async function runCommand(line) {
     case "/plan": return openOverlay("engine", { planFor: arg || null });
     case "/engine": return openOverlay("engine");
     case "/downloads": return openOverlay("downloads");
+    case "/monitor": case "/top": case "/resources": {
+      openOverlay("monitor", { tab: cmd === "/resources" || arg === "resources" ? "resources" : "users" });
+      return;
+    }
     case "/server": case "/api": {
       if (arg === "start" || arg === "stop") {
         try { const s = await api("/api/server", { method: "POST", body: { action: arg } }); feed(s.running ? "ok" : "info", s.running ? `local server running at ${s.url}` : s.error || "local server stopped"); }
@@ -810,7 +814,7 @@ async function runCommand(line) {
     }
     case "/system": S.cur.system = arg; saveSessions(); return feed("info", arg ? "system prompt set for this chat" : "system prompt cleared");
     case "/ctx": await saveSetting({ ctx: parseInt(arg, 10) || 16384 }); return feed("info", `default context ${arg}; reload the model to apply`);
-    case "/users": await saveSetting({ users: Math.max(1, parseInt(arg, 10) || 1) }); return feed("info", `serving ${arg} concurrent user(s) on next load`);
+    case "/users": if (!arg) return openOverlay("monitor", { tab: "users" }); await saveSetting({ users: Math.max(1, parseInt(arg, 10) || 1) }); return feed("info", `serving ${arg} concurrent user(s) on next load`);
     case "/skin": {
       const s = SKINS.includes(arg) ? arg : SKINS[(SKINS.indexOf(S.settings?.skin) + 1) % SKINS.length];
       document.documentElement.dataset.skin = s; await saveSetting({ skin: s }); return feed("info", `skin: ${s}`);
@@ -860,9 +864,9 @@ function openOverlay(kind, opts = {}) {
   clearInterval(S.ovTimer);
   $("#overlay").hidden = false;
   $("#ov-tabs").innerHTML = "";
-  const titles = { models: "Models", engine: "Engine", downloads: "Downloads", gpu: "GPUs & backends", settings: "Settings", logs: "Backend log", help: "(•̀ᴗ•́)و Commands", history: "Chats", server: "Local server · OpenAI-compatible API" };
+  const titles = { models: "Models", engine: "Engine", downloads: "Downloads", gpu: "GPUs & backends", settings: "Settings", logs: "Backend log", help: "(•̀ᴗ•́)و Commands", history: "Chats", server: "Local server · OpenAI-compatible API", monitor: "Monitor · users and resources" };
   $("#ov-title").textContent = titles[kind] || kind;
-  ({ models: ovModels, engine: ovEngine, downloads: ovDownloads, gpu: ovGpu, settings: ovSettings, logs: ovLogs, help: ovHelp, history: ovHistory, server: ovServer }[kind])(opts);
+  ({ models: ovModels, engine: ovEngine, downloads: ovDownloads, gpu: ovGpu, settings: ovSettings, logs: ovLogs, help: ovHelp, history: ovHistory, server: ovServer, monitor: ovMonitor }[kind])(opts);
 }
 function closeOverlay() { $("#overlay").hidden = true; clearInterval(S.ovTimer); S.ov = null; $("#input").focus(); }
 function tabs(list, cur, onPick) {
@@ -1284,7 +1288,7 @@ async function ovGpu() {
       <div><span class="lbl">vLLM:</span> <span class="${g.vllm_ok ? "oktxt" : "muted"}">${esc(g.vllm)}</span></div></div>`).join("") + `</div>`;
   h += `<div class="sec" style="margin-top:16px">llama.cpp backend <span class="muted">(low-memory tiered engine, default)</span></div>`;
   h += be.active ? `<div>active: <span class="gold">${esc(be.active.variant)}</span> ${esc(be.active.version || "")} <span class="muted">${esc(be.active.exe)}</span></div>` : `<div class="warntxt">no backend installed</div>`;
-  h += `<div class="toolbar" style="margin-top:8px"><select class="in" id="bv">${Object.entries(be.variants).map(([k, v]) => `<option value="${k}" ${k === be.recommended ? "selected" : ""}>${k}${k === be.recommended ? " (recommended)" : ""} - ${esc(v)}</option>`).join("")}</select>
+  h += `<div class="toolbar" style="margin-top:8px"><select class="in" id="bv" style="max-width:100%;min-width:0;flex:1 1 220px">${Object.entries(be.variants).map(([k, v]) => `<option value="${k}" ${k === be.recommended ? "selected" : ""}>${k}${k === be.recommended ? " (recommended)" : ""} - ${esc(v)}</option>`).join("")}</select>
     <button class="btn" id="bi">Install / update</button><button class="btn sec2" id="bu">Check for update</button><span id="bstat" class="dimtxt"></span></div>`;
   if (be.installed?.length) h += `<div class="dimtxt">installed: ${be.installed.map((c) => `${esc(c.variant)} ${esc(c.version || "")} (${esc(c.source)})`).join(" · ")}</div>`;
   h += `<div class="dimtxt">New MoE architectures land in llama.cpp first; updating the backend is how Talos runs brand-new models.</div>`;
@@ -1314,11 +1318,14 @@ async function ovGpu() {
     const v = await api("/api/vllm");
     const yes = (x) => `<span class="oktxt">✓ ${x}</span>`, no = (x) => `<span class="muted">✗ ${x}</span>`;
     let t = `<div class="kv" style="grid-template-columns:90px 1fr">`;
+    t += `<span class="k">Talos's</span><span>${v.managed ? yes(`vLLM ${esc(v.managed.version || "")} · ${esc(v.targets?.[v.managed.target] || v.managed.target || "")} · ${esc(v.managed.where || "")}`) : no(v.target ? "not set up yet · <b>Set up vLLM</b> below installs it" : "no GPU here that vLLM supports")}</span>`;
     t += `<span class="k">native</span><span>${v.native ? yes("vllm " + esc(v.native.version)) : no("not on PATH")}</span>`;
-    if (v.platform === "win32") t += `<span class="k">WSL2</span><span>${v.wsl ? (v.wsl.vllm ? yes(`vLLM ${esc(v.wsl.vllm)} in ${esc(v.wsl.distro)}`) : no(`${esc(v.wsl.distro)} found, vLLM not installed · run <code>pip install vllm</code> inside WSL`)) : no("no WSL distro · run <code>wsl --install</code>")}</span>`;
+    if (v.platform === "win32") t += `<span class="k">WSL2</span><span>${v.wsl ? (v.wsl.vllm ? yes(`vLLM ${esc(v.wsl.vllm)} in ${esc(v.wsl.distro)}`) : no(`${esc(v.wsl.distro)} found · no vLLM of your own in it (Set up vLLM installs Talos's)`)) : no("no WSL distro · run <code>wsl --install</code>")}</span>`;
     t += `<span class="k">Docker</span><span>${v.docker?.running ? yes("running" + (v.docker.nvidia_runtime ? " · NVIDIA runtime" : "")) : no(v.docker ? "installed but not running" : "not installed")}</span>`;
     t += `<span class="k">external</span><span>${v.external ? yes(esc(v.external)) : no("none (Settings > Serving)")}</span></div>`;
     t += `<div style="margin-top:6px">${v.launcher ? `ready via <span class="gold">${esc(v.launcher)}</span>` : `<span class="warntxt">no vLLM launcher available</span>`} · ${v.supported_gpu ? '<span class="oktxt">this machine has a vLLM-capable GPU</span>' : '<span class="muted">no vLLM-capable GPU here; llama.cpp is the right engine for this machine</span>'}</div>`;
+    const tsel = Object.entries(v.targets || {}).map(([k, l]) => `<option value="${esc(k)}" ${k === (v.managed?.target || v.target || "cpu") ? "selected" : ""}>${esc(l)}</option>`).join("");
+    t += `<div class="toolbar" style="margin-top:8px"><select class="in" id="vtarget" style="max-width:100%;min-width:0;flex:0 1 260px">${tsel}</select><button class="btn" id="vsetup">${v.managed ? "Reinstall vLLM" : "Set up vLLM"}</button>${v.managed ? `<button class="btn sec2" id="vremove">Remove</button>` : ""}<span class="dimtxt">${v.place ? "installs into " + esc(v.place) : v.platform === "win32" ? "needs WSL2 (wsl --install -d Ubuntu-24.04)" : ""}</span></div><div id="vsetupout"></div>`;
     t += `<div class="toolbar" style="margin-top:8px"><input class="in" id="vrepo" placeholder="owner/model to serve, e.g. Qwen/Qwen4-35B-A3B-FP8" style="flex:1"><button class="btn sec2" id="vchk">Check fit</button><button class="btn" id="vgo" ${v.launcher ? "" : "disabled"}>Serve</button></div><div id="vout"></div>`;
     $("#vl").outerHTML = `<div>${t}</div>`;
     $("#vchk").onclick = async () => {
@@ -1329,6 +1336,38 @@ async function ovGpu() {
       } catch (e) { $("#vout").innerHTML = `<div class="errtxt">${esc(e.message)}</div>`; }
     };
     $("#vgo").onclick = () => serveVllm($("#vrepo").value.trim());
+    const gen = S.ovGen = (S.ovGen || 0) + 1;
+    const showSetup = (s) => {
+      const box = $("#vsetupout");
+      if (!box || !s || (!s.active && !s.done && !s.error)) return;
+      const icon = { done: '<span class="oktxt">✓</span>', active: '<span class="gold">◌</span>', error: '<span class="errtxt">✗</span>', skipped: '<span class="muted">–</span>' };
+      let h = `<div class="steps" style="margin-top:6px">` + (s.steps || []).map((x) => `<div>${icon[x.state] || '<span class="muted">·</span>'} ${esc(x.label)}${x.detail ? ` <span class="dimtxt">· ${esc(x.detail)}</span>` : ""}</div>`).join("") + `</div>`;
+      if (s.need && s.active) h += `<div class="mbar" style="margin:6px 0"><i class="c-w" style="width:${Math.min(100, (100 * (s.bytes || 0)) / s.need).toFixed(1)}%"></i></div>`;
+      for (const f of s.fixes || []) h += `<div class="oktxt">⚕ Fixed: ${esc(f)}</div>`;
+      if (s.error) h += `<div class="note warn">${esc(s.error)}</div>`;
+      else if (s.done) h += `<div class="note ok">vLLM is ready. Pick <b>vLLM</b> in Settings → Serving engine, or serve a model above.</div>`;
+      box.innerHTML = h;
+    };
+    const pollSetup = async () => {
+      if (gen !== S.ovGen || !$("#vsetupout")) return;
+      try {
+        const s = await api("/api/vllm/setup");
+        showSetup(s);
+        if (s.active) setTimeout(pollSetup, 1000);
+        else if (s.done && $("#vsetup")?.textContent === "Set up vLLM") setTimeout(() => ovGpu && ovGpu(), 1500);
+      } catch (e) { /* the panel was closed */ }
+    };
+    $("#vsetup").onclick = async () => {
+      $("#vsetup").disabled = true;
+      try { showSetup(await api("/api/vllm/setup", { method: "POST", body: { target: $("#vtarget").value } })); pollSetup(); }
+      catch (e) { $("#vsetupout").innerHTML = `<div class="errtxt">${esc(e.message)}</div>`; $("#vsetup").disabled = false; }
+    };
+    if ($("#vremove")) $("#vremove").onclick = async () => {
+      if (!confirm("Remove Talos's vLLM install? Models stay; you can set it up again any time.")) return;
+      try { await api("/api/vllm/setup", { method: "POST", body: { action: "remove" } }); ovGpu && ovGpu(); }
+      catch (e) { $("#vsetupout").innerHTML = `<div class="errtxt">${esc(e.message)}</div>`; }
+    };
+    pollSetup();
   } catch (e) { $("#vl").innerHTML = `<span class="errtxt">${esc(e.message)}</span>`; }
 }
 
@@ -1375,13 +1414,15 @@ async function ovSettings(opts = {}) {
     ${f("resume_downloads", "Resume downloads when Talos starts", chk("resume_downloads"))}
     ${f("download_connections", "Connections per download", txt("download_connections", "80px"), "1–16. 8 is fastest on Hugging Face; fewer leaves more of a slow line for everything else")}
     <div class="h">vLLM</div>
-    ${f("vllm_launcher", "Launcher", sel("vllm_launcher", ["auto", "native", "wsl", "docker", "external"]))}
+    ${f("vllm_launcher", "Launcher", sel("vllm_launcher", ["auto", "managed", "native", "wsl", "docker", "external"]), "managed = the vLLM Talos sets up (F5 → Set up vLLM); auto picks the best one available")}
     ${f("vllm_url", "External vLLM URL", txt("vllm_url"), "e.g. http://gpu-server:8000 (Talos proxies it)")}
     ${f("vllm_wsl_distro", "WSL distro", txt("vllm_wsl_distro", "200px"), "empty = default distro")}
     ${f("vllm_image", "Docker image", txt("vllm_image"), "empty = vllm/vllm-openai (NVIDIA) or rocm/vllm (AMD)")}
     ${f("vllm_gpu_util", "GPU memory utilisation", txt("vllm_gpu_util", "80px"))}
+    ${f("vllm_max_seqs", "Most requests at once", txt("vllm_max_seqs", "80px"), "0 = vLLM decides from the memory it has (it batches every request that fits)")}
     ${f("vllm_kv_fp8", "FP8 KV cache", chk("vllm_kv_fp8"))}
     ${f("vllm_trust_remote_code", "Trust remote code", chk("vllm_trust_remote_code"), "only for repos you trust: runs Python from the model repo")}
+    ${f("vllm_extra_args", "Extra vllm serve flags", txt("vllm_extra_args"), "e.g. --tool-call-parser hermes --enable-auto-tool-choice")}
     <div class="h">Models & Hugging Face</div>
     ${f("models_dir", "Models folder", txt("models_dir"), "now: " + esc(s.models_dir_resolved) + " · put it on your fastest NVMe drive")}
     ${f("find_other_apps", "Use GGUFs from other apps", chk("find_other_apps"), "lists models from LM Studio, Ollama, the Hugging Face cache, Jan, GPT4All and Downloads, run in place (never copied, moved or deleted)")}
@@ -1396,6 +1437,7 @@ async function ovSettings(opts = {}) {
     ${f("system_prompt", "Default system prompt", `<textarea class="in" id="s-system_prompt" rows="2" style="width:100%">${esc(s.system_prompt || "")}</textarea>`)}
     ${f("temperature", "Temperature", txt("temperature", "80px"), "empty = model default")}
     ${f("skin", "Skin", sel("skin", SKINS))}
+    ${f("notify", "Desktop notifications", chk("notify"), "Linux: model ready, a load failed, an app connected (mako, dunst, swaync)")}
   </div><div class="toolbar" style="margin-top:14px"><button class="btn big" id="ssave">Save</button><span class="dimtxt">OpenAI-compatible API: http://${esc(s.host)}:${esc(s.port)}/v1</span></div>`;
   $("#ssave").onclick = async () => {
     const out = {};
@@ -1410,6 +1452,7 @@ async function ovSettings(opts = {}) {
     out.download_connections = Math.min(16, Math.max(1, out.download_connections || 8));
     out.users = Math.max(1, out.users); out.ctx = Math.max(512, out.ctx || 16384); out.port = out.port || 8420;
     for (const k of ["gpu_reserve_gb", "ram_reserve_gb", "vllm_gpu_util"]) out[k] = parseFloat(out[k]) || 0;
+    out.vllm_max_seqs = Math.max(0, parseInt(out.vllm_max_seqs, 10) || 0);
     out.temperature = out.temperature === "" ? null : parseFloat(out.temperature);
     try { await saveSetting(out); document.documentElement.dataset.skin = S.settings.skin; toast("saved"); closeOverlay(); }
     catch (e) { toast(e.message, true); }
@@ -1510,7 +1553,7 @@ async function ovLogs() {
 }
 function ovHelp() {
   body().innerHTML = `<div class="rows">` + COMMANDS.map(([c, d]) => `<div class="row" style="grid-template-columns: 160px 1fr"><span class="gold">${esc(c)}</span><span class="dimtxt">${esc(d)}</span></div>`).join("") +
-    `</div><div class="note" style="margin-top:12px">Keys: <b>Enter</b> send · <b>Shift+Enter</b> newline · <b>Esc</b> stop generation / close panel · <b>Ctrl+P</b> command palette · <b>F2</b>–<b>F8</b> panels · <b>↑</b> edit last message · drop a <b>.gguf</b> on the window to run it · <b>Ctrl+V</b> or drop an image to show it to a vision model.<br>API: any OpenAI client works against the local server at <span class="gold">http://127.0.0.1:${esc(S.status?.api_server?.port || S.settings?.server_port || 1234)}/v1</span> (<span class="cmd" data-cmd="/server">/server</span>).</div>`;
+    `</div><div class="note" style="margin-top:12px">Keys: <b>Enter</b> send · <b>Shift+Enter</b> newline · <b>Esc</b> stop generation / close panel · <b>Ctrl+P</b> command palette · <b>F2</b>–<b>F9</b> panels · <b>↑</b> edit last message · drop a <b>.gguf</b> on the window to run it · <b>Ctrl+V</b> or drop an image to show it to a vision model.<br>API: any OpenAI client works against the local server at <span class="gold">http://127.0.0.1:${esc(S.status?.api_server?.port || S.settings?.server_port || 1234)}/v1</span> (<span class="cmd" data-cmd="/server">/server</span>).</div>`;
 }
 function ovHistory() {
   body().innerHTML = `<div class="toolbar"><button class="btn" id="hnew">New chat</button></div><div class="rows">` + S.sessions.filter((s) => s.messages.length).map((s) => `<div class="row" style="grid-template-columns: 1fr 160px 80px" data-sid="${s.id}">
@@ -1573,7 +1616,7 @@ function bindInput() {
       else if (S.abort) S.abort.abort();
       else $("#slash").hidden = true;
     }
-    const fk = { F2: "/models", F3: "/engine", F4: "/downloads", F5: "/gpu", F6: "/settings", F7: "/history", F8: "/server" }[e.key];
+    const fk = { F2: "/models", F3: "/engine", F4: "/downloads", F5: "/gpu", F6: "/settings", F7: "/history", F8: "/server", F9: "/monitor" }[e.key];
     if (fk) { e.preventDefault(); runCommand(fk); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") { e.preventDefault(); palette(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") { e.preventDefault(); runCommand("/new"); }
@@ -1820,6 +1863,130 @@ async function ovServer() {
     if (document.activeElement === port) return;
     try { st = await api("/api/server"); draw(); } catch { /* keep the last view */ }
   }, 1500);
+}
+
+// ------------------------------------------------------------------------------------------- monitor (F9)
+// Users: everyone using the API and what they're running right now. Resources: where memory, GPU and disk go.
+async function ovMonitor(o = {}) {
+  clearInterval(S.ovTimer);   // switching tabs calls this again: only the newest tab may redraw
+  const gen = (S.monGen = (S.monGen || 0) + 1);
+  const tab = o.tab || "users";
+  tabs([["users", "Users"], ["resources", "Resources"]], tab, (t) => ovMonitor({ tab: t }));
+  let d = null, newKey = null;
+  const pct = (x) => (x == null ? "–" : Math.round(x * 100) + "%");
+  const ago = (ts) => { if (!ts) return "never"; const s = Date.now() / 1000 - ts; return s < 60 ? "just now" : s < 3600 ? Math.floor(s / 60) + " min ago" : s < 86400 ? Math.floor(s / 3600) + " h ago" : new Date(ts * 1000).toLocaleDateString(); };
+  const secs = (s) => (s < 60 ? s.toFixed(0) + "s" : Math.floor(s / 60) + "m " + Math.round(s % 60) + "s");
+  const num = (n) => (n == null ? "–" : Number(n).toLocaleString());
+  // a stacked bar: [[label, bytes, cssClass], ...] out of total
+  const bar = (parts, total) => {
+    const segs = parts.filter((p) => p[1] > 0 && total > 0);
+    return `<div class="mbar">${segs.map(([l, v, c]) => `<span class="${c}" style="width:${Math.max(0.4, (100 * v) / total).toFixed(2)}%" title="${esc(l)}: ${human(v)}"></span>`).join("")}</div>
+      <div class="mlegend">${segs.map(([l, v, c]) => `<span><i class="${c}"></i>${esc(l)} <b>${human(v)}</b></span>`).join("")}</div>`;
+  };
+  body().innerHTML = `<div class="dimtxt">loading…</div>`;
+
+  const drawUsers = () => {
+    const u = d.users, e = u.engine || {}, act = u.active || [];
+    const online = u.people.filter((p) => p.online).length;
+    let h = `<div class="toolbar" style="margin:0 0 8px">
+      <span class="pill ${act.length ? "ok" : ""}">${act.length ? '<span class="live-dot">●</span>' : "○"} ${act.length} running</span>
+      ${e.waiting ? `<span class="pill warn">${e.waiting} waiting in the queue</span>` : ""}
+      <span class="pill">${online} online · ${u.people.length} seen</span>
+      <span class="pill">${num(u.totals.requests)} requests · ${num(u.totals.prompt_tokens)} tokens in · ${num(u.totals.tokens)} out${u.totals.errors ? ` · ${u.totals.errors} failed` : ""}</span>
+      ${e.kv_used_frac != null ? `<span class="pill gold" title="share of the KV cache the engine is using right now">KV cache ${pct(e.kv_used_frac)}</span>` : ""}
+      ${e.prefix_hit_rate != null ? `<span class="pill" title="vLLM prefix cache hits">prefix hits ${pct(e.prefix_hit_rate)}</span>` : ""}
+      <span style="flex:1"></span><span class="muted" style="font-size:12px">never the prompts or answers</span></div>`;
+    if ((e.slots || []).length) {
+      h += `<div class="slots" title="llama.cpp's parallel slots: each serves one request at a time">${e.slots.map((s) => `<span class="${s.busy ? "busy" : ""}">slot ${s.id}${s.busy ? ` · ${num(s.decoded)} tok` : ""}</span>`).join("")}</div>`;
+    }
+    h += `<div class="sec">Running now</div>`;
+    h += act.length ? `<div class="tscroll"><table class="reqs"><tr><th>who</th><th>app</th><th>from</th><th>model</th><th>doing</th><th>for</th><th>prompt</th><th>tokens so far</th><th>speed</th></tr>${act.map((a) => `<tr>
+        <td class="gold">${esc(a.user || a.app)}</td><td>${esc(a.user ? a.app : "")}</td><td>${a.local ? "this PC" : esc(a.client)}</td><td>${esc(a.model || "–")}</td>
+        <td><span class="live-dot">●</span> ${esc(a.phase)}</td><td>${secs(a.running_s)}</td>
+        <td>${a.prompt_tokens != null ? num(a.prompt_tokens) : a.est_prompt_tokens ? "≈" + num(a.est_prompt_tokens) : "–"}</td><td>${num(a.live_tokens)}</td><td>${a.live_tok_s ? a.live_tok_s + " tok/s" : "–"}</td></tr>`).join("")}</table></div>`
+      : `<div class="muted">nothing running right now</div>`;
+    h += `<div class="sec" style="margin-top:14px">Everyone</div>`;
+    h += u.people.length ? `<div class="tscroll"><table class="reqs"><tr><th></th><th>name</th><th>key</th><th>apps</th><th>from</th><th>first seen</th><th>last seen</th><th>requests</th><th>tokens in → out</th><th>failed</th><th>last model</th><th></th></tr>${u.people.map((p) => `<tr class="${p.user_id && p.enabled === false ? "off" : ""}">
+        <td>${p.active ? '<span class="live-dot">●</span>' : p.online ? '<span class="oktxt">●</span>' : '<span class="muted">○</span>'}</td>
+        <td class="gold">${esc(p.name || "–")}</td><td>${p.user_id ? (p.removed ? '<span class="muted">key removed</span>' : `<span class="tag">${esc(p.hint || "own key")}</span>${p.enabled === false ? ' <span class="errtxt">off</span>' : ""}`) : '<span class="muted">shared / none</span>'}</td>
+        <td class="muted">${esc((p.apps || [p.app]).filter(Boolean).join(", ") || "–")}</td><td>${(p.addresses || []).map((a) => (["127.0.0.1", "::1"].includes(a) ? "this PC" : esc(a))).join(", ") || "–"}</td>
+        <td>${ago(p.first)}</td><td>${p.active ? '<span class="acc">now</span>' : ago(p.last)}</td><td>${num(p.requests)}</td>
+        <td>${num(p.prompt_tokens || 0)} → ${num(p.tokens || 0)}</td><td>${p.errors ? `<span class="errtxt">${p.errors}</span>` : "0"}</td><td>${esc(p.last_model || "–")}</td>
+        <td class="acts">${p.user_id && !p.removed ? `<button class="btn sec2" data-uact="${p.enabled === false ? "enable" : "disable"}" data-uid="${esc(p.user_id)}">${p.enabled === false ? "turn on" : "turn off"}</button><button class="btn danger" data-uact="delete" data-uid="${esc(p.user_id)}" data-uname="${esc(p.name)}">remove</button>` : ""}</td></tr>`).join("")}</table></div>`
+      : `<div class="muted">no one has used the API yet. Start the local server (F8) and point an app at it.</div>`;
+    h += `<div class="sec" style="margin-top:14px">Give someone their own key</div>
+      <div class="muted" style="font-size:12px;margin-bottom:6px">Their requests show under their name here. Turning a key off locks just that person out. ${u.auth ? "" : "Making a key turns on <b>Require API key</b> for the local server."}</div>
+      <div class="toolbar" style="margin:0"><input class="in" id="mu-name" placeholder="name, e.g. Sam's laptop" style="width:240px"><button class="btn" id="mu-add">Create key</button></div>
+      ${newKey ? `<div class="note ok" style="margin-top:8px">Key for <b>${esc(newKey.name)}</b>: <span class="gold">${esc(newKey.key)}</span> <button class="btn sec2" data-copytext="${esc(newKey.key)}">copy</button><br><span class="muted">Shown once: Talos keeps only a fingerprint of it. Give it to them with the server URL (F8).</span></div>` : ""}`;
+    body().innerHTML = h;
+    $("#mu-add").onclick = async () => {
+      const name = $("#mu-name").value.trim();
+      if (!name) return $("#mu-name").focus();
+      try { const r = await api("/api/users", { method: "POST", body: { action: "create", name } }); newKey = { name: r.user.name, key: r.key }; await refresh(); }
+      catch (err) { toast(err.message, true); }
+    };
+    $("#mu-name").onkeydown = (ev) => { if (ev.key === "Enter") $("#mu-add").click(); };
+    $$("[data-uact]").forEach((b) => (b.onclick = async () => {
+      if (b.dataset.uact === "delete" && !confirm(`Remove ${b.dataset.uname}'s key? Apps using it stop working.`)) return;
+      try { await api("/api/users", { method: "POST", body: { action: b.dataset.uact, id: b.dataset.uid } }); await refresh(); } catch (err) { toast(err.message, true); }
+    }));
+  };
+
+  const drawResources = () => {
+    const r = d.resources, m = r.metrics || {};
+    let h = `<div class="toolbar" style="margin:0 0 8px"><span class="pill ${r.state === "ready" ? "ok" : r.state === "loading" ? "warn" : ""}">${esc(r.state || "idle")}</span>
+      ${r.model ? `<span class="gold">${esc(r.model)}</span><span class="muted">${esc(r.engine || "")}${r.mode ? " · " + esc(r.mode) : ""}${r.strategy === "cache" ? " · MoE cache" : ""}</span>` : `<span class="muted">no model loaded: the bars show what other programs use</span>`}
+      <span style="flex:1"></span>${r.ctx ? `<span class="muted">${num(r.ctx)} tokens of context${r.users_slots > 1 ? ` · ${r.users_slots} slots` : ""}</span>` : ""}</div>`;
+    for (const g of r.gpus) {
+      const t = g.talos || {}, used = g.used;
+      const parts = [["model weights", t.weights, "c-w"], ["MoE cache", t.moe_cache, "c-moe"], ["KV cache", t.kv, "c-kv"],
+        ["compute", (t.compute || 0) + (t.recurrent || 0), "c-cmp"], ["other programs", g.other, "c-oth"]];
+      const free = Math.max(0, g.total - parts.reduce((s, p) => s + (p[1] || 0), 0));
+      parts.push(["free", free, "c-free"]);
+      h += `<div class="mcard"><div class="mhead"><span class="name">${esc(g.name)}</span><span class="muted">${esc(g.device || g.vendor)}${g.integrated ? " · shares system RAM" : ""}${g.arch ? " · " + esc(g.arch) : ""}</span><span style="flex:1"></span>
+        ${g.util != null ? `<span class="pill ${g.util > 80 ? "gold" : ""}">GPU ${Math.round(g.util)}%</span>` : ""}${g.temp ? `<span class="pill">${Math.round(g.temp)}°C</span>` : ""}${g.power ? `<span class="pill">${Math.round(g.power)} W</span>` : ""}
+        <span class="muted">${human(used ?? 0)} of ${human(g.total)} in use${t.estimated ? " · Talos's share is the plan's estimate" : ""}</span></div>${bar(parts, g.total)}</div>`;
+    }
+    const ram = r.ram, rt = ram.talos || {};
+    const ramTalos = (rt.weights || 0) + (rt.kv || 0) + (rt.compute || 0);
+    h += `<div class="mcard"><div class="mhead"><span class="name">System RAM</span><span style="flex:1"></span>${ram.engine_resident ? `<span class="muted" title="pages of the engine actually in RAM right now (mapped weights count once read)">engine holds ${human(ram.engine_resident)}</span>` : ""}
+      <span class="muted">${human(ram.used)} of ${human(ram.total)} in use</span></div>${bar([["model weights", rt.weights, "c-w2"], ["KV cache", rt.kv, "c-kv"], ["compute", rt.compute, "c-cmp"],
+        ["other programs", Math.max(0, ram.used - ramTalos), "c-oth"], ["free", ram.available, "c-free"]], ram.total)}</div>`;
+    const dk = r.disk;
+    h += `<div class="mcard"><div class="mhead"><span class="name">Disk</span><span class="muted">${esc(dk.kind || "")}</span><span style="flex:1"></span>
+      <span class="pill ${dk.read_bps > 50e6 ? "gold" : ""}">reading ${human(dk.read_bps)}/s</span><span class="muted">${human(dk.free)} free</span></div>
+      ${dk.streamed ? `<div class="muted" style="font-size:12.5px">${human(dk.streamed)} of the model stays on disk and is read as it's needed (the experts no token has asked for yet).</div>` : `<div class="muted" style="font-size:12.5px">${dk.model_bytes ? "the whole model fits in memory: nothing is read from disk while it runs" : "nothing streamed from disk"}</div>`}</div>`;
+    if ((r.layers || []).length) {
+      const cls = (t) => ({ vram: "c-w", ram: "c-w2", ssd: "c-ssd", sparse: "c-ssd", mixed: "c-mix" }[t] || "c-free");
+      h += `<div class="mcard"><div class="mhead"><span class="name">Where each layer lives</span><span class="muted">top: attention and shared weights · bottom: experts</span></div>
+        <div class="lmap">${r.layers.map((L) => `<span title="layer ${L.i}: core on ${L.core} (${human(L.core_bytes)})${L.experts ? `, experts on ${L.experts} (${human(L.expert_bytes)})` : ""}"><i class="${cls(L.core)}"></i><i class="${L.experts ? cls(L.experts) : cls(L.core)}"></i></span>`).join("")}</div>
+        <div class="mlegend"><span><i class="c-w"></i>GPU</span><span><i class="c-w2"></i>RAM</span><span><i class="c-ssd"></i>disk (streamed)</span><span><i class="c-mix"></i>split</span></div></div>`;
+    }
+    const shares = r.kv_shares || [];
+    if (r.kv_total || shares.length || m.kv_used_frac != null) {
+      const used = shares.reduce((s, x) => s + x.bytes, 0);
+      h += `<div class="mcard"><div class="mhead"><span class="name">KV cache by user</span><span style="flex:1"></span>${m.kv_used_frac != null ? `<span class="pill gold">engine reports ${pct(m.kv_used_frac)} in use</span>` : ""}<span class="muted">${human(r.kv_total)} reserved</span></div>
+        ${shares.length ? bar([...shares.map((x, i) => [`${x.who}${x.estimated ? " (≈)" : ""}`, x.bytes, "c-u" + (i % 6)]), ["free", Math.max(0, r.kv_total - used), "c-free"]], Math.max(r.kv_total, used))
+          : `<div class="muted" style="font-size:12.5px">no requests running · each one takes about ${human(r.kv_per_token * 1000)} per 1,000 tokens of conversation</div>`}</div>`;
+    }
+    if (r.vllm) {
+      const v = r.vllm;
+      h += `<div class="mcard"><div class="mhead"><span class="name">vLLM</span></div><div class="kv" style="grid-template-columns:220px 1fr">
+        <span class="lbl">weights</span><span>${human(v.weights)}</span><span class="lbl">GPUs (tensor parallel)</span><span>${v.tp || 1}</span>
+        <span class="lbl">offloaded to RAM</span><span>${v.cpu_offload_gb ? v.cpu_offload_gb + " GB" : "none"}</span><span class="lbl">full-length requests that fit</span><span>${num(v.max_full_seqs)}</span>
+        ${m.running != null ? `<span class="lbl">running · waiting</span><span>${num(m.running)} · ${num(m.waiting)}</span>` : ""}</div></div>`;
+    }
+    body().innerHTML = h;
+  };
+
+  const refresh = async () => {
+    try { d = await api(`/api/monitor?what=${tab}`); } catch (err) { if (!d) body().innerHTML = `<div class="note err">${esc(err.message)}</div>`; return; }
+    if (S.ov?.kind !== "monitor" || gen !== S.monGen) return;
+    if (tab === "users") { if (document.activeElement?.id === "mu-name") return; drawUsers(); } else drawResources();
+  };
+  body().onclick = (ev) => { const c = ev.target.closest("[data-copytext]"); if (c) { navigator.clipboard.writeText(c.dataset.copytext); toast("copied"); } };
+  await refresh();
+  if (gen === S.monGen) S.ovTimer = setInterval(refresh, 1500);
 }
 
 // ------------------------------------------------------------------------------------------- boot

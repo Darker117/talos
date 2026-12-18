@@ -2,11 +2,19 @@
 
 Run giant mixture-of-experts LLMs on the hardware you have.
 
-Talos is a desktop inference engine for Windows. It takes models far bigger than your GPU, such as **DeepSeek-V4.1-Flash-1214** (763B), GLM-5.3, Kimi-K3 and Qwen4, and spreads their weights across three memory tiers: **VRAM → RAM → SSD**. The hot path stays on the GPU. Cold routed experts live in RAM, and whatever is left streams from your NVMe drive. The UI is a terminal-styled chat in violet and blue over a slowly turning ASCII galaxy, with slash commands and a live status bar. Other apps can use your models through a built-in local server, the way they would with LM Studio.
+Talos is a desktop inference engine for Windows and Linux. It takes models far bigger than your GPU, such as **DeepSeek-V4.1-Flash-1214** (763B), GLM-5.3, Kimi-K3 and Qwen4, and spreads their weights across three memory tiers: **VRAM → RAM → SSD**. The hot path stays on the GPU. Cold routed experts live in RAM, and whatever is left streams from your NVMe drive. The UI is a terminal-styled chat in violet and blue over a slowly turning ASCII galaxy, with slash commands and a live status bar. Other apps can use your models through a built-in local server, the way they would with LM Studio.
 
 ## Install
 
 Run `TalosSetup-0.1.0.exe`. It installs for your user, so there is no admin prompt. Open **Talos** from the Start menu. That's all.
+
+**Linux** (any distro, x86-64 or ARM, no root needed):
+
+```sh
+curl -fsSL https://github.com/Darker117/talos/releases/latest/download/install.sh | sh
+```
+
+It sets up its own Python with [uv](https://github.com/astral-sh/uv) in `~/.local/share/talos-app`, adds `talos` (the window) and `talos-cli` to `~/.local/bin`, a menu entry, the icon and double-click for `.gguf` files, and checks what the GPU needs (Vulkan loader, render group). Updates work like on Windows. `~/.local/share/talos-app/uninstall.sh` removes it and keeps your models.
 
 New to this? **[SETUP.md](SETUP.md)** walks you through it in 5 steps (the same guide is in the Start menu as *Talos Setup Guide*, and `/guide` shows it in the app).
 
@@ -14,10 +22,12 @@ On first start, Talos checks your GPUs and sets up the matching engine:
 
 | GPU | llama.cpp build | vLLM (multi-user) |
 |---|---|---|
-| NVIDIA | CUDA 13 (or CUDA 12 on older drivers) | yes, via WSL2 or Docker |
-| AMD Radeon | Vulkan (bundled); ROCm optional for RX 7000/9000 | Linux/ROCm only |
-| Intel Arc | SYCL (Vulkan as fallback) | Linux/XPU only |
-| Integrated / none | Vulkan / CPU, with shared RAM as VRAM | no |
+| NVIDIA | CUDA 13 (or CUDA 12 on older drivers) | yes: on Linux, or inside WSL2 on Windows |
+| AMD Radeon | Vulkan (bundled); ROCm for RX 7000/9000 and Ryzen AI Max on Linux | Linux (ROCm): RX 7900, RX 9000, Ryzen AI Max, Instinct |
+| Intel Arc | SYCL on Windows, Vulkan on Linux | Linux (XPU) |
+| Integrated / none | Vulkan / CPU, with shared RAM as VRAM | no (a CPU build exists for trying it out) |
+
+**vLLM** is set up by Talos: Settings → Serving → **Set up vLLM** (or `talos-cli vllm setup`) installs the right build for your card into Talos's own folder (CUDA 13, CUDA 12, ROCm, Intel XPU or CPU), downloads FlashInfer's kernels on NVIDIA, and checks that PyTorch sees the GPU before calling it done. On Windows it does this inside WSL2 (`wsl --install -d Ubuntu-24.04` once). Your own vLLM (on PATH, in WSL, or Docker's `vllm/vllm-openai`) and an external vLLM server by URL work too.
 
 ## Use it
 
@@ -32,6 +42,7 @@ On first start, Talos checks your GPUs and sets up the matching engine:
 * **Load settings (like LM Studio)**: **⚙ Settings** next to a model (or `/plan <model>`) opens every load option, grouped as LM Studio groups them: context length, max concurrent predictions, unified KV cache, GPU offload (layers), force expert weights onto the CPU (first N layers, like `--n-cpu-moe`), MoE expert cache, offload KV cache to GPU memory, flash attention, multi-GPU split and main GPU, separate K and V cache quantization, CPU threads and prompt threads, evaluation and physical batch size, keep model in memory (mlock), try mmap(), memory to keep free, number of experts, RoPE frequency base, scale and scaling, seed, thinking, full-size sliding-window cache, vision and speculative decoding. Empty fields stay **auto** (Talos plans them); anything you set is used as-is. The memory plan, layer map, speed estimate and exact llama.cpp command update as you type, with a warning when your choice won't fit. **Remember for this model** saves the settings (marked ●), and every later load uses them, including just-in-time loads from other apps; Settings keeps the defaults for models you haven't customised. If a load with your own GPU layers runs out of memory, the self-repair moves layers for that one load and leaves your saved settings alone. Options a llama.cpp build doesn't know are left out.
 * **F3 Engine**: load or unload, see the plan and the exact llama.cpp command, and view logs.
 * **F8 Server**: the local API server for other apps (see below).
+* **F9 Monitor** (`/monitor`, `/users`, or `talos-cli top` in a terminal): **Users** lists every app and person using the API, what each is running right now (live token count and speed, or *waiting for a free slot*), the engine's queue, and everyone's totals. Give someone **their own key** and their requests show under their name; turn a key off to lock just them out (Talos keeps only a fingerprint of each key). **Resources** shows where everything sits: per GPU, the model's weights, the MoE cache, the KV cache, compute buffers, what other programs use and what's free, with live GPU load, temperature and power; the same for RAM; how much of the model streams from disk and how fast it's being read; a map of where each layer's attention and experts live; and each user's share of the KV cache. Never the prompts or the answers.
 * **F5 GPU**: vendor check, backend install and update (new MoE architectures land in llama.cpp first, so updating the backend keeps Talos current), and vLLM launcher detection.
 * Type `/` in the chat for every command (`/models`, `/download`, `/load`, `/serve`, `/server`, `/plan`, `/users`, `/ctx`, `/gpu`, `/backend`, `/skin`, …). `/skin` switches between twilight (the default) and the bronze, ember, aegean, graphite and parchment looks.
 
@@ -87,9 +98,19 @@ client = OpenAI(base_url="http://127.0.0.1:1234/v1", api_key="talos")
 print(client.chat.completions.create(model="<id from /server>", messages=[{"role": "user", "content": "Hello!"}]).choices[0].message.content)
 ```
 
+## Linux and Hyprland
+
+Everything works the same on Linux: the window (a native Wayland window in Chromium, Chrome, Brave or Edge; your default browser otherwise), the terminal version, the local server, downloads and updates. Talos reads the GPUs from sysfs (including AMD's VRAM and GTT, so a Ryzen AI Max shows its full shared memory) and picks the matching llama.cpp build: CUDA for NVIDIA, Vulkan for AMD and Intel, ROCm on request. On a Ryzen AI Max, if the kernel limits how much RAM the GPU may use, the load plan says which `ttm.pages_limit` / `amdgpu.gttsize` values would let it use more.
+
+On **Hyprland** (or any tiling setup):
+* `talos-cli hyprland` writes `~/.config/hypr/talos.conf` (window rules matched to Talos's real window class, plus keys: **Super+T** opens Talos, **Super+Shift+T** toggles a Talos scratchpad, **Super+Alt+T** opens `talos-cli top`) and a Waybar module (`~/.config/waybar/talos.jsonc` and `talos.css`). It never edits your own configs; it prints the `source =` and `include` lines to add. It writes hyprlang (0.53+ `windowrule = … match:class …`, older `windowrulev2`), which Hyprland 0.55 still reads; if your config is Lua, copy the same rules into it.
+* The Waybar module shows the model and live speed (`✦ granite-3.1 · 2 running · 325 tok/s · ⇄ 2`), with who's generating in the tooltip; click opens Talos, right-click unloads, middle-click opens `talos-cli top`. `talos-cli waybar` never starts Talos by itself.
+* `talos-cli top` is a full-screen live dashboard for a terminal tile.
+* Notifications (model ready, a load failed, an app connected, a repair) go through `notify-send`, so mako, dunst and swaync show them. Settings → *notify* turns them off.
+
 ## App API
 
-The window's own address, `http://127.0.0.1:8420/v1`, also serves `chat/completions`, `completions` and `models` for the loaded model. With llama.cpp, `-np <users>` gives each concurrent user their own slot. For heavy multi-user serving on an NVIDIA box, choose **vLLM** in Settings → Serving engine. Talos starts it through your own vLLM install (native, WSL2 or Docker `vllm/vllm-openai`) and proxies it on the same `/v1` URL.
+The window's own address, `http://127.0.0.1:8420/v1`, also serves `chat/completions`, `completions` and `models` for the loaded model. With llama.cpp, `-np <users>` gives each concurrent user their own slot. For heavy multi-user serving, choose **vLLM** in Settings → Serving engine: continuous batching and paged attention serve many people far more efficiently. Talos starts it (its own install, your own, Docker, or an external server), gives it a random API key so only Talos can reach it, shows its start-up phases (downloading weights, measuring memory, capturing GPU graphs), explains failures in plain words (out of memory, context too long, gated model, unsupported architecture), and proxies it on the same `/v1` URL. Settings → *vLLM extra args* passes more `vllm serve` flags (for example `--tool-call-parser hermes --enable-auto-tool-choice`).
 
 Network access requires an API key (`Authorization: Bearer <key>`). Without one, Talos answers only this PC and only its own pages; other websites in your browser cannot drive the local API.
 

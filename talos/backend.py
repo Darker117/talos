@@ -11,10 +11,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import zipfile
@@ -27,17 +29,50 @@ RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30
 EXE = "llama-server.exe" if sys.platform == "win32" else "llama-server"
 NO_WINDOW = hardware.NO_WINDOW
 
-VARIANTS = {
-    # variant: (asset pattern, extra runtime asset pattern or None, description)
-    "vulkan": (r"bin-win-vulkan-x64\.zip$", None, "Vulkan: any NVIDIA, AMD or Intel GPU"),
-    "cuda-13.5": (r"bin-win-cuda-13\.\d-x64\.zip$", r"^cudart-llama-bin-win-cuda-13\.\d-x64\.zip$",
-                  "CUDA 13: NVIDIA RTX 20-series and newer, recent driver"),
-    "cuda-12.4": (r"bin-win-cuda-12\.\d-x64\.zip$", r"^cudart-llama-bin-win-cuda-12\.\d-x64\.zip$",
-                  "CUDA 12: NVIDIA, older drivers"),
-    "rocm": (r"bin-win-(rocm|hip)[^/]*-x64\.zip$", None, "ROCm/HIP: AMD Radeon RX 7000/9000"),
-    "sycl": (r"bin-win-sycl-x64\.zip$", None, "SYCL/oneAPI: Intel Arc"),
-    "cpu": (r"bin-win-cpu-x64\.zip$", None, "CPU only"),
+
+def platform_key() -> str:
+    """Which set of llama.cpp builds fits this computer: win, linux-x64, linux-arm64 (or other)."""
+    if sys.platform == "win32":
+        return "win"
+    if sys.platform.startswith("linux"):
+        return "linux-arm64" if platform.machine().lower() in ("aarch64", "arm64") else "linux-x64"
+    return "other"
+
+
+# variant: (asset pattern, extra runtime asset pattern or None, description)
+ALL_VARIANTS: dict[str, dict[str, tuple[str, str | None, str]]] = {
+    "win": {
+        "vulkan": (r"bin-win-vulkan-x64\.zip$", None, "Vulkan: any NVIDIA, AMD or Intel GPU"),
+        "cuda-13.5": (r"bin-win-cuda-13\.\d-x64\.zip$", r"^cudart-llama-bin-win-cuda-13\.\d-x64\.zip$",
+                      "CUDA 13: NVIDIA RTX 20-series and newer, recent driver"),
+        "cuda-12.4": (r"bin-win-cuda-12\.\d-x64\.zip$", r"^cudart-llama-bin-win-cuda-12\.\d-x64\.zip$",
+                      "CUDA 12: NVIDIA, older drivers"),
+        "rocm": (r"bin-win-(rocm|hip)[^/]*-x64\.zip$", None, "ROCm/HIP: AMD Radeon RX 7000/9000"),
+        "sycl": (r"bin-win-sycl-x64\.zip$", None, "SYCL/oneAPI: Intel Arc"),
+        "cpu": (r"bin-win-cpu-x64\.zip$", None, "CPU only"),
+    },
+    # Linux builds are tar.gz files for Ubuntu; they keep their libraries next to llama-server ($ORIGIN),
+    # so they run on any distribution with a recent enough glibc.
+    "linux-x64": {
+        "vulkan": (r"bin-ubuntu-vulkan-x64\.tar\.gz$", None,
+                   "Vulkan: any NVIDIA, AMD or Intel GPU (needs the distro's Vulkan driver)"),
+        "cuda-13.5": (r"bin-ubuntu-cuda-13\.\d-x64\.tar\.gz$", r"^cudart-llama-.*bin-ubuntu-cuda-13\.\d-x64\.tar\.gz$",
+                      "CUDA 13: NVIDIA RTX 20-series and newer, driver 580 or newer"),
+        "cuda-12.8": (r"bin-ubuntu-cuda-12\.\d-x64\.tar\.gz$", r"^cudart-llama-.*bin-ubuntu-cuda-12\.\d-x64\.tar\.gz$",
+                      "CUDA 12: NVIDIA, driver 570 or newer"),
+        "rocm": (r"bin-ubuntu-(rocm|hip)[\d.\-]*-x64\.tar\.gz$", None,
+                 "ROCm/HIP: AMD Radeon RX 7000/9000 and Ryzen AI (needs the amdgpu driver)"),
+        "sycl": (r"bin-ubuntu-sycl-fp16-x64\.tar\.gz$", None, "SYCL: Intel Arc (needs Intel's oneAPI runtime)"),
+        "cpu": (r"bin-ubuntu-x64\.tar\.gz$", None, "CPU only"),
+    },
+    "linux-arm64": {
+        "vulkan": (r"bin-ubuntu-vulkan-arm64\.tar\.gz$", None, "Vulkan: any GPU with a Vulkan driver"),
+        "cuda-13.5": (r"bin-ubuntu-cuda-13\.\d-arm64\.tar\.gz$",
+                      r"^cudart-llama-.*bin-ubuntu-cuda-13\.\d-arm64\.tar\.gz$", "CUDA 13: NVIDIA (DGX Spark, Jetson Thor)"),
+        "cpu": (r"bin-ubuntu-arm64\.tar\.gz$", None, "CPU only"),
+    },
 }
+VARIANTS = ALL_VARIANTS.get(platform_key(), {})
 
 _lock = threading.Lock()
 _install_state: dict[str, Any] = {"active": False, "variant": None, "done": 0, "total": 0, "error": None, "phase": ""}
@@ -225,6 +260,64 @@ def parse_version(text: str) -> str:
     return f"b{m.group(1)}" if m else ""
 
 
+# Linux: system libraries llama.cpp builds load, and the package that has each one, per distro family
+LIB_PKGS = {
+    "libgomp.so.1": {"debian": "libgomp1", "fedora": "libgomp", "arch": "gcc-libs", "suse": "libgomp1"},
+    "libvulkan.so.1": {"debian": "libvulkan1 mesa-vulkan-drivers", "fedora": "vulkan-loader mesa-vulkan-drivers",
+                       "arch": "vulkan-icd-loader", "suse": "libvulkan1"},
+    "libssl.so.3": {"debian": "libssl3", "fedora": "openssl-libs", "arch": "openssl", "suse": "libopenssl3"},
+    "libcrypto.so.3": {"debian": "libssl3", "fedora": "openssl-libs", "arch": "openssl", "suse": "libopenssl3"},
+    "libcurl.so.4": {"debian": "libcurl4", "fedora": "libcurl", "arch": "curl", "suse": "libcurl4"},
+    "libstdc++.so.6": {"debian": "libstdc++6", "fedora": "libstdc++", "arch": "gcc-libs", "suse": "libstdc++6"},
+    "libnuma.so.1": {"debian": "libnuma1", "fedora": "numactl-libs", "arch": "numactl", "suse": "libnuma1"},   # vLLM's CPU build
+    "g++": {"debian": "g++", "fedora": "gcc-c++", "arch": "gcc", "suse": "gcc-c++"},   # vLLM's CPU build compiles its kernels
+}
+MISSING_LIB = re.compile(r"(lib[\w.+-]+?\.so(?:\.\d+)*): cannot open shared object file")
+GPU_RUNTIME_LIB = re.compile(r"^lib(amdhip|hipblas|rocblas|rocm|hsa-runtime|cublas|cudart|cuda\.|nvidia|sycl|ze_loader|"
+                             r"mkl|svml|OpenCL|vulkan)", re.I)
+
+
+def distro_family(os_release: str = "/etc/os-release", text: str | None = None) -> str:
+    """debian, fedora, arch, suse, or '' (for package-install hints). `text`: an os-release read elsewhere (WSL)."""
+    if text is None:
+        try:
+            text = Path(os_release).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+    txt = text.lower()
+    ids = " ".join(re.findall(r"^(?:id|id_like)=\"?([^\"\n]+)", txt, re.M))
+    for fam, keys in (("arch", ("arch", "manjaro", "endeavouros", "cachyos")), ("fedora", ("fedora", "rhel", "centos", "nobara")),
+                      ("suse", ("suse",)), ("debian", ("debian", "ubuntu", "mint", "pop"))):
+        if any(k in ids for k in keys):
+            return fam
+    return ""
+
+
+def install_hint(libs: list[str], family: str | None = None) -> str:
+    """The command that installs these libraries on this distro, e.g. 'sudo apt install libgomp1'."""
+    fam = distro_family() if family is None else family
+    pkgs = []
+    for lib in libs:
+        p = LIB_PKGS.get(lib, {}).get(fam or "debian")
+        if p and p not in pkgs:
+            pkgs.append(p)
+    if not pkgs:
+        return ""
+    cmd = {"arch": "sudo pacman -S --needed", "fedora": "sudo dnf install", "suse": "sudo zypper install"}.get(fam, "sudo apt install")
+    return f"{cmd} {' '.join(pkgs)}"
+
+
+def missing_libs(exe: str) -> list[str]:
+    """Linux: shared libraries the engine needs that this system doesn't have (from ldd)."""
+    if not sys.platform.startswith("linux") or not shutil.which("ldd"):
+        return []
+    try:
+        r = subprocess.run(["ldd", exe], capture_output=True, text=True, timeout=20, cwd=str(Path(exe).parent))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({m.group(1) for m in re.finditer(r"^\s*(\S+)\s*=>\s*not found", r.stdout, re.M)})
+
+
 def version(exe: str) -> str:
     return parse_version(_run(exe, ["--version"], timeout=30))
 
@@ -287,20 +380,29 @@ def hardware_now() -> tuple[hardware.Hardware, bool]:
 
 # --------------------------------------------------------------------------- install / update
 
+def _has_builds(assets: list[dict[str, Any]]) -> bool:
+    """Does this release carry a build for this computer (its Vulkan or CPU build, say)?"""
+    pats = [p for p, _, _ in VARIANTS.values()]
+    return any(re.search(p, a.get("name", "")) for a in assets for p in pats)
+
+
 def latest_release(force: bool = False) -> dict[str, Any]:
-    """The newest llama.cpp build that ships Windows binaries.
+    """The newest llama.cpp build that ships binaries for this computer.
 
     ggml-org now publishes stable vX.Y.Z releases (marked "latest" on GitHub, with no binaries) next to
     the bNNNNN builds that carry them (flagged as pre-releases), so "latest" is the wrong question."""
+    if not VARIANTS:
+        raise RuntimeError(f"Talos has no llama.cpp builds for {platform.system()} {platform.machine()}; "
+                           "install llama-server yourself and set its path in Settings")
     rels = net.get_json(RELEASES, ttl=0 if force else 3600)
     rel = None
     for r in rels if isinstance(rels, list) else []:
-        if r.get("draft") or not any("-bin-win-" in a.get("name", "") for a in r.get("assets", [])):
+        if r.get("draft") or not _has_builds(r.get("assets", [])):
             continue
         if rel is None or (r.get("published_at") or "") > (rel.get("published_at") or ""):
             rel = r
     if rel is None:
-        raise RuntimeError("no llama.cpp release with Windows builds found on GitHub")
+        raise RuntimeError(f"no llama.cpp release with {platform_key()} builds found on GitHub")
     return {"tag": rel.get("tag_name"), "published": rel.get("published_at"),
             "assets": [{"name": a["name"], "size": a["size"], "url": a["browser_download_url"],
                         "digest": a.get("digest")} for a in rel.get("assets", [])]}
@@ -320,6 +422,67 @@ def update_available() -> dict[str, Any]:
 
 def install_status() -> dict[str, Any]:
     return dict(_install_state)
+
+
+def _strip_top(names: list[str]) -> str:
+    """The single folder every entry sits in ("llama-b13435/"), or "" when there isn't one."""
+    tops = {n.replace("\\", "/").lstrip("./").split("/", 1)[0] for n in names if n.strip("./")}
+    if len(tops) != 1:
+        return ""
+    top = tops.pop()
+    return top + "/" if any("/" in n.replace("\\", "/").lstrip("./") for n in names) else ""
+
+
+def extract(archive: Path, dest: Path) -> None:
+    """Unpack a .zip or .tar.gz build into dest, dropping the one folder it is wrapped in (llama-b13435/,
+    cudart-llama-…/) so the CUDA runtime lands next to llama-server. Refuses paths that leave dest."""
+    dest.mkdir(parents=True, exist_ok=True)
+    name = archive.name.lower()
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            infos = z.infolist()
+            top = _strip_top([i.filename for i in infos])
+            for i in infos:
+                rel = i.filename.replace("\\", "/")
+                rel = rel[len(top):] if top and rel.startswith(top) else rel
+                p = Path(rel)
+                if not rel or p.is_absolute() or ".." in p.parts:
+                    if rel:
+                        raise RuntimeError("unsafe path in archive")
+                    continue
+                if i.is_dir():
+                    (dest / p).mkdir(parents=True, exist_ok=True)
+                    continue
+                (dest / p).parent.mkdir(parents=True, exist_ok=True)
+                with z.open(i) as src, open(dest / p, "wb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+        return
+    if name.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar")):
+        with tarfile.open(archive) as t:
+            members = t.getmembers()
+            top = _strip_top([m.name for m in members])
+            keep = []
+            for m in members:
+                n = m.name.lstrip("./")
+                if top:
+                    if not n.startswith(top):
+                        continue  # the wrapping folder itself
+                    m.name = n[len(top):]
+                if not m.name:
+                    continue
+                if m.name.startswith("/") or ".." in Path(m.name).parts:
+                    raise RuntimeError("unsafe path in archive")
+                if (m.issym() or m.islnk()) and (m.linkname.startswith("/") or ".." in Path(m.linkname).parts):
+                    raise RuntimeError("unsafe link in archive")
+                if m.islnk() and top and m.linkname.startswith(top):
+                    m.linkname = m.linkname[len(top):]
+                keep.append(m)
+            try:
+                t.extractall(dest, members=keep, filter="data")
+            except TypeError:  # Python without extraction filters (checked above instead)
+                t.extractall(dest, members=keep)
+        return
+    raise RuntimeError(f"don't know how to unpack {archive.name}")
 
 
 def install_and_wait(variant: str, on_progress=None, timeout: float = 1800) -> dict[str, Any]:
@@ -378,12 +541,7 @@ def _install(variant: str) -> None:
             if digest and h.hexdigest() != digest:
                 raise RuntimeError(f"checksum mismatch for {a['name']}")
             _install_state["phase"] = f"unpacking {a['name']}"
-            with zipfile.ZipFile(zpath) as z:
-                for m in z.infolist():
-                    name = Path(m.filename)
-                    if name.is_absolute() or ".." in name.parts:
-                        raise RuntimeError("unsafe path in archive")
-                z.extractall(tmp_dir / "x")
+            extract(zpath, tmp_dir / "x")
             zpath.unlink()
         x = tmp_dir / "x"
         exe = next(x.rglob(EXE), None)
@@ -392,6 +550,9 @@ def _install(variant: str) -> None:
         if exe.parent != x:  # flatten one nested folder
             for item in exe.parent.iterdir():
                 shutil.move(str(item), str(x / item.name))
+            exe = x / EXE
+        if os.name != "nt":
+            exe.chmod(exe.stat().st_mode | 0o111)
         shutil.rmtree(target, ignore_errors=True)
         x.rename(target)
         (target / "VERSION").write_text(rel["tag"])

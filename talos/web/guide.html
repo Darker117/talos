@@ -102,7 +102,7 @@
 
 <h2 id="need">What you need</h2>
 <ul>
-  <li>Windows 10 or 11 (64-bit).</li>
+  <li>Windows 10 or 11 (64-bit), or Linux (any distro, 64-bit Intel/AMD or ARM).</li>
   <li>A graphics card helps a lot: <b>NVIDIA</b>, <b>AMD</b> or <b>Intel</b> all work. No graphics card also works, just slower.</li>
   <li>Disk space for models. The starter model is 0.8 GB; big models are 20 to 400 GB. An NVMe SSD makes giant models much faster.</li>
   <li>Internet to download models. After that, Talos works offline.</li>
@@ -117,6 +117,10 @@
       Tick <b>Add talos-cli to PATH</b> if you want Talos in any terminal.</li>
   <li>Leave <b>Launch Talos</b> ticked and click <b>Finish</b>.</li>
 </ol>
+<p><b>On Linux</b>, open a terminal and paste (no <code>sudo</code>):</p>
+<pre><code>curl -fsSL https://github.com/Darker117/talos/releases/latest/download/install.sh | sh</code></pre>
+<p>Then open <b>Talos</b> from your app menu or type <code>talos</code>. If the installer says something is missing, it prints the
+   one command that installs it. On Hyprland, run <code>talos-cli hyprland</code> once for window rules, keys and a Waybar module.</p>
 
 <h2 id="first"><span class="n">2</span>First start</h2>
 <p>Talos opens and checks your graphics card. You don't install drivers or Python.</p>
@@ -201,6 +205,10 @@
    In the other app, set the OpenAI base URL to the address shown there, usually:</p>
 <pre><code>http://127.0.0.1:1234/v1</code></pre>
 <p>If LM Studio is already using port 1234, Talos uses 1235 and tells you. Models load by themselves when an app asks for one.</p>
+<p><b>Sharing with other people:</b> press <kbd>F9</kbd> (or type <code>/users</code>) to see everyone using Talos and what each is
+   running right now. Under <i>Give someone their own key</i>, type their name and click <b>Create key</b>, then send them the key
+   with the address from F8. Their requests show under their name, and <b>turn off</b> locks just them out. The <b>Resources</b> tab
+   shows where your GPU, RAM and disk go.</p>
 
 <h2 id="cli">The terminal version</h2>
 <p>Start menu → <b>Talos Terminal</b>, or run <code>talos-cli</code> in any terminal if you ticked "Add to PATH".

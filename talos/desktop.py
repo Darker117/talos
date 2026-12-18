@@ -19,7 +19,26 @@ from . import config, paths, server, update
 from .runtime import ENGINE
 
 
-def _browser() -> str | None:
+# Chromium-family browsers that can open an "app mode" window (no tabs or address bar), best first.
+LINUX_BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge",
+                  "microsoft-edge-stable", "brave-browser", "brave", "vivaldi", "vivaldi-stable", "opera")
+FLATPAK_BROWSERS = ("com.google.Chrome", "org.chromium.Chromium", "com.microsoft.Edge", "com.brave.Browser",
+                    "com.vivaldi.Vivaldi", "io.github.ungoogled_software.ungoogled_chromium")
+
+
+def _flatpak_browser() -> list[str] | None:
+    """A browser installed as a Flatpak (Fedora Silverblue, Steam Deck, Mint...): ["flatpak", "run", id]."""
+    fp = shutil.which("flatpak")
+    if not fp:
+        return None
+    roots = [Path.home() / ".local/share/flatpak/app", Path("/var/lib/flatpak/app")]
+    for app in FLATPAK_BROWSERS:
+        if any((r / app).is_dir() for r in roots):
+            return [fp, "run", app]
+    return None
+
+
+def _browser() -> str | list[str] | None:
     cands = []
     if sys.platform == "win32":
         for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
@@ -27,14 +46,17 @@ def _browser() -> str | None:
                 cands += [Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
                           Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"]
     else:
-        for n in ("microsoft-edge", "google-chrome", "chromium", "chromium-browser"):
+        for n in LINUX_BROWSERS:
             w = shutil.which(n)
             if w:
                 cands.append(Path(w))
-        cands.append(Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+        cands += [Path("/snap/bin/chromium"), Path("/opt/google/chrome/google-chrome"),
+                  Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
     for c in cands:
         if c.exists():
             return str(c)
+    if sys.platform.startswith("linux"):
+        return _flatpak_browser()
     return None
 
 
@@ -49,10 +71,26 @@ def open_window(url: str) -> subprocess.Popen | None:
     if not exe:
         return None
     profile = paths.app_dir() / "window"
-    args = [exe, f"--app={url}", f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+    if isinstance(exe, list):  # Flatpak: the sandbox can only write inside its own folder
+        profile = Path.home() / ".var" / "app" / exe[-1] / "talos-window"
+    elif os.path.realpath(exe).startswith("/snap/") or exe.startswith("/snap/"):
+        # Snap: no access to hidden folders such as ~/.local, only to the snap's own
+        profile = Path.home() / "snap" / Path(exe).name / "common" / "talos-window"
+    args = [*(exe if isinstance(exe, list) else [exe]), f"--app={url}", f"--user-data-dir={profile}",
+            "--no-first-run", "--no-default-browser-check",
             "--window-size=1440,920", "--disable-background-mode", "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding", "--disable-features=Translate,msEdgeSidebarV2,msUndersideButton"]
-    return subprocess.Popen(args, creationflags=0x08000000 if sys.platform == "win32" else 0)
+    if sys.platform.startswith("linux"):
+        args.append("--class=talos")  # matches StartupWMClass in talos.desktop: the dock shows Talos's icon
+        if os.environ.get("WAYLAND_DISPLAY"):
+            # a native Wayland window (sharp on scaled screens, Hyprland rules apply), not XWayland
+            args += ["--ozone-platform-hint=auto", "--enable-wayland-ime"]
+    try:
+        return subprocess.Popen(args, creationflags=0x08000000 if sys.platform == "win32" else 0,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=sys.platform != "win32")
+    except OSError:
+        return None
 
 
 def _fallback_window(url: str) -> None:
@@ -60,10 +98,13 @@ def _fallback_window(url: str) -> None:
     webbrowser.open(url)
     try:
         import tkinter as tk
+        if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            raise ImportError("no display")
     except ImportError:
         print(f"Talos is running at {url}  (Ctrl+C to quit)")
-        while True:
-            time.sleep(3600)
+        while not update.EXIT.wait(3600):
+            pass
+        return
     root = tk.Tk()
     root.title("Talos")
     root.configure(bg="#0e0e17")

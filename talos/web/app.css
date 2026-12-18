@@ -384,3 +384,30 @@ body.dropping::after {
 
 /* keep a number and its unit together when a line wraps */
 .nw { white-space: nowrap; }
+
+/* ---------------------------------------------------------------- monitor: users and resources */
+.mcard { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 0 0 10px; background: color-mix(in srgb, var(--panel) 70%, transparent); }
+.mhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 13px; }
+.mbar { display: flex; height: 16px; border-radius: 5px; overflow: hidden; background: var(--bg2); border: 1px solid var(--line); }
+.mbar span { height: 100%; transition: width .6s ease; }
+.mbar span + span { box-shadow: inset 1px 0 0 rgba(0, 0, 0, .35); }
+.mlegend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+.mlegend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.mlegend b { color: var(--text); font-weight: 400; }
+.c-w { background: var(--t-vram); } .c-w2 { background: var(--t-ram); } .c-ssd { background: var(--t-ssd); }
+.c-moe { background: #f0abfc; } .c-kv { background: #7dd3fc; } .c-cmp { background: #5eead4; }
+.c-mix { background: linear-gradient(135deg, var(--t-vram) 50%, var(--t-ram) 50%); }
+.c-oth { background: repeating-linear-gradient(45deg, #4b4680, #4b4680 3px, #3a3668 3px, #3a3668 6px); }
+.c-free { background: transparent; }
+.mlegend i.c-free { border: 1px solid var(--line); }
+.c-u0 { background: #a78bfa; } .c-u1 { background: #60a5fa; } .c-u2 { background: #f0abfc; }
+.c-u3 { background: #5eead4; } .c-u4 { background: #fcd38d; } .c-u5 { background: #93c5fd; }
+.lmap { display: grid; grid-template-columns: repeat(auto-fill, minmax(11px, 1fr)); gap: 2px; }
+.lmap span { display: flex; flex-direction: column; gap: 1px; height: 22px; }
+.lmap i { flex: 1; border-radius: 2px; }
+.slots { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.slots span { border: 1px solid var(--line); border-radius: 6px; padding: 1px 8px; font-size: 12px; color: var(--muted); }
+.slots span.busy { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 40%, transparent); }
+table.reqs tr.off td { opacity: .5; }
+.note.ok { border-color: var(--ok); }
+.tscroll { overflow-x: auto; max-width: 100%; }

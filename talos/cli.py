@@ -52,7 +52,7 @@ ANVIL = [
 FACES = ["(•̀ᴗ•́)و", "(ง •̀_•́)ง", "ᕦ(ò_óˇ)ᕤ", "(⌐■_■)", "(｡•̀ᴗ-)✧", "ʕ•ᴥ•ʔ"]
 VERBS = ["forging", "smelting", "hammering", "tempering", "casting", "annealing"]
 SLASH = ["/help", "/get", "/open", "/info", "/rescan", "/image", "/update", "/token", "/doctor", "/guide", "/models", "/abliterated", "/search", "/download", "/load", "/serve", "/server", "/unload", "/plan", "/status", "/gpu",
-         "/backend", "/downloads", "/users", "/ctx", "/new", "/system", "/retry", "/undo", "/clear", "/quit"]
+         "/backend", "/downloads", "/top", "/users", "/ctx", "/new", "/system", "/retry", "/undo", "/clear", "/quit"]
 
 
 # =========================================================================== client
@@ -755,13 +755,10 @@ class Chat:
             elif cmd == "/backend":
                 parts = arg.split()
                 if parts[:1] == ["install"]:
-                    st = cl.call("POST", "/api/backend/install", {"variant": parts[1] if len(parts) > 1 else None})
-                    while st.get("active"):
-                        time.sleep(0.5)
-                        st = cl.call("GET", "/api/backend")["install"]
-                        con.print(f"\r  ┊ {st['phase']} {100 * st['done'] / max(1, st['total']):.0f}%   ", end="")
-                    con.print()
-                    feed(con, "✓" if not st.get("error") else "✗", st.get("error") or st["phase"])
+                    st = cl.call("GET", "/api/backend")["install"]
+                    if not st.get("active"):
+                        st = cl.call("POST", "/api/backend/install", {"variant": parts[1] if len(parts) > 1 else None})
+                    self.wait_backend(st)
                 else:
                     b = cl.call("GET", "/api/backend?check=1")
                     a = b.get("active")
@@ -770,6 +767,12 @@ class Chat:
                     u = b.get("update") or {}
                     if u.get("update"):
                         feed(con, "⇡", f"update available: {u['latest']} · /backend install", TITLE)
+            elif cmd in ("/top", "/monitor"):
+                from .clitools import top
+                top(con, cl)
+            elif cmd == "/users" and not arg:
+                from .clitools import users_cli
+                users_cli(con, cl, "list", [])
             elif cmd == "/users":
                 config.update({"users": max(1, int(arg or 1))})
                 feed(con, "◆", f"{arg} concurrent users on next load")
@@ -1083,6 +1086,20 @@ class Chat:
             time.sleep(1.2)  # the server starts the load when the download completes
         self.wait_ready()
 
+    def wait_backend(self, st: dict | None = None) -> None:
+        """Show a llama.cpp download until it finishes (the CLI may be the process doing it)."""
+        con, cl = self.con, self.cl
+        st = st or cl.call("GET", "/api/backend")["install"]
+        if not st.get("active"):
+            return
+        while st.get("active"):
+            con.print(f"\r  ┊ {st['phase']} {100 * st['done'] / max(1, st['total']):.0f}%   ", end="")
+            time.sleep(0.5)
+            st = cl.call("GET", "/api/backend")["install"]
+        con.print()
+        feed(con, "✓" if not st.get("error") else "✗", st.get("error") or f"llama.cpp {st.get('variant') or ''} is ready",
+             OK if not st.get("error") else ERR)
+
     def doctor(self, fix: bool = True) -> None:
         con = self.con
         feed(con, "⚕", "checking everything and fixing what Talos can…" if fix else "checking everything…", LABEL)
@@ -1096,6 +1113,8 @@ class Chat:
             feed(con, icon, f"{c['name']}: {c['detail']}" + (f" → {c['fixed']}" if c["fixed"] else ""), style)
         bad = sum(1 for c in r["checks"] if not c["ok"] and not c["fixed"])
         feed(con, "✓" if not bad else "!", "all good" if not bad else f"{bad} thing(s) need you: see the ✗ lines", OK if not bad else WARN)
+        if getattr(self.cl, "local", False):
+            self.wait_backend()   # this process runs the server: leaving now would stop the download
 
 
 # =========================================================================== entry
@@ -1146,6 +1165,17 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--stay", action="store_true", help="save it but stay on the current channel")
     s = sub.add_parser("backend", help="llama.cpp backends")
     s.add_argument("action", nargs="*")
+    sub.add_parser("top", help="live dashboard: who is using Talos and where GPU, RAM and disk go")
+    s = sub.add_parser("users", help="people using the API: list, or give someone their own key (add/off/on/remove NAME)")
+    s.add_argument("action", nargs="?")
+    s.add_argument("name", nargs="*")
+    s = sub.add_parser("vllm", help="vLLM for serving many people: status, setup, remove")
+    s.add_argument("action", nargs="?", choices=["status", "setup", "remove"])
+    s.add_argument("--target", choices=["cuda13", "cuda12", "rocm", "xpu", "cpu"])
+    s = sub.add_parser("waybar", help="a line of JSON for a Waybar custom module (never starts Talos)")
+    s.add_argument("--follow", action="store_true", help="keep printing a line every 2 seconds")
+    sub.add_parser("hyprland", help="write Hyprland window rules, keybinds and a Waybar module")
+    sub.add_parser("unload", help="unload the model (if Talos is running)")
     a = ap.parse_args(argv)
     con = _console()
 
@@ -1204,12 +1234,35 @@ def main(argv: list[str] | None = None) -> None:
         return update_cli(con, a.check, a.channel)
     if a.cmd == "token":
         return token_cli(con, a.clear, a.stay)
+    if a.cmd == "waybar":
+        from .clitools import waybar
+        return waybar(a.follow)
+    if a.cmd == "hyprland":
+        from .clitools import hyprland_cli
+        return hyprland_cli(con)
+    if a.cmd == "unload":
+        from . import server
+        if server.running(port=int(config.get("port"))):
+            Client(int(config.get("port"))).call("POST", "/api/unload", {})
+            con.print(f"[{OK}]✓[/] unloaded")
+        else:
+            con.print(f"[{MUTED}]Talos isn't running[/]")
+        return
     cl = ensure_server()
     chat = Chat(con, cl)
     if a.cmd is None:
         return chat.run()
     if a.cmd == "requests":
         return chat.server_log(40)
+    if a.cmd == "top":
+        from .clitools import top
+        return top(con, cl)
+    if a.cmd == "users":
+        from .clitools import users_cli
+        return users_cli(con, cl, a.action, a.name)
+    if a.cmd == "vllm":
+        from .clitools import vllm_cli
+        return vllm_cli(con, cl, a.action, a.target)
     if a.cmd == "list":
         chat.command("/models")
     elif a.cmd == "search":

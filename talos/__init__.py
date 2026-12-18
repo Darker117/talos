@@ -5,7 +5,7 @@ NVMe), drives a llama.cpp kernel backend with that plan, and manages model
 downloads from Hugging Face.
 """
 
-__version__ = "0.2.4"
-RELEASE_DATE = "2026-12-16"
+__version__ = "0.2.5"
+RELEASE_DATE = "2026-12-18"
 APP_NAME = "Talos"
 USER_AGENT = f"talos/{__version__}"

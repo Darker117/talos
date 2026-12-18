@@ -46,6 +46,11 @@ $buildJson = [ordered]@{ version = $version; channel = $Channel; build = $Build;
                          date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText((Join-Path $Root "talos\_build.json"), $buildJson, (New-Object Text.UTF8Encoding $false))
 
+Step "Building the Linux package (talos-*.whl for install.sh)"
+Get-ChildItem (Join-Path $Root "dist") -Filter "talos-*-py3-none-any.whl" -ErrorAction SilentlyContinue | Remove-Item -Force
+& $py (Join-Path $Root "tools\build_wheel.py") --out (Join-Path $Root "dist")
+if ($LASTEXITCODE) { throw "building the Linux package failed" }
+
 # keep the exe's file properties in step with talos/__init__.py
 $nums = ($base -split '[.\-+]')[0..2] + @("$Build")
 $tuple = ($nums[0..3] | ForEach-Object { [int]$_ }) -join ", "

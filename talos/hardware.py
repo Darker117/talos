@@ -31,6 +31,9 @@ class GPU:
     device: str = ""             # llama.cpp device name, e.g. Vulkan0 / CUDA0
     bandwidth_gbs: float = 0.0
     shares_ram: bool = False     # iGPU without a carve-out: its memory comes out of RAM
+    gtt: int = 0                 # Linux amdgpu: system memory the GPU may map (GTT), on top of its own
+    arch: str = ""               # AMD gfx target (gfx1151) or NVIDIA compute capability (8.9), when known
+    pci: str = ""                # PCI slot (0000:c5:00.0) on Linux
 
 
 @dataclass
@@ -219,18 +222,197 @@ def _nvidia_smi() -> list[GPU]:
         exe = cand if os.path.exists(cand) else None
     if not exe:
         return []
+    def query(fields: str) -> str:
+        return subprocess.run([exe, f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW).stdout
     try:
-        out = subprocess.run([exe, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW).stdout
+        out = query("name,memory.total,memory.free,compute_cap,pci.bus_id")
+        if "Field" in out and "not a valid field" in out:  # very old drivers: no compute_cap
+            out = query("name,memory.total,memory.free")
     except Exception:
         return []
     gpus = []
     for i, line in enumerate(out.strip().splitlines()):
         parts = [p.strip() for p in line.split(",")]
         if len(parts) >= 3:
-            total, free = int(float(parts[1])) * 1024 ** 2, int(float(parts[2])) * 1024 ** 2
-            gpus.append(GPU(parts[0], "nvidia", total, free, total, False, f"CUDA{i}", _gpu_bw(parts[0], False)))
+            try:
+                total, free = int(float(parts[1])) * 1024 ** 2, int(float(parts[2])) * 1024 ** 2
+            except ValueError:
+                continue
+            g = GPU(parts[0], "nvidia", total, free, total, False, f"CUDA{i}", _gpu_bw(parts[0], False))
+            if len(parts) >= 4 and re.match(r"^\d+\.\d+$", parts[3]):
+                g.arch = parts[3]
+            if len(parts) >= 5:
+                g.pci = parts[4].lower()[-12:] if parts[4] else ""
+            gpus.append(g)
     return gpus
+
+
+# --------------------------------------------------------------------------- linux details
+
+PCI_VENDORS = {"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel"}
+
+
+def _read(p, default: str = "") -> str:
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def _read_int(p) -> int:
+    try:
+        return int(_read(p, "0") or 0)
+    except ValueError:
+        return 0
+
+
+def _pci_name(slot: str, vendor_id: str, device_id: str) -> str:
+    """The marketing name lspci knows for a PCI device ("Navi 31 [Radeon RX 7900 XTX]"), or ""."""
+    lspci = shutil.which("lspci")
+    if lspci and slot:
+        try:
+            out = subprocess.run([lspci, "-vmm", "-s", slot], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"^Device:\s*(.+)$", out, re.M)
+            if m and not re.fullmatch(r"[0-9a-f]{4}", m.group(1).strip(), re.I):
+                return m.group(1).strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    ven, dev = vendor_id.lower().removeprefix("0x"), device_id.lower().removeprefix("0x")
+    for db in ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"):
+        try:
+            with open(db, encoding="utf-8", errors="replace") as f:
+                in_vendor = False
+                for line in f:
+                    if line.startswith("#") or not line.strip():
+                        continue
+                    if not line.startswith("\t"):
+                        in_vendor = line[:4].lower() == ven
+                    elif in_vendor and not line.startswith("\t\t") and line[1:5].lower() == dev:
+                        return line[5:].strip()
+        except OSError:
+            continue
+    return ""
+
+
+def gfx_name(target_version: int) -> str:
+    """KFD's gfx_target_version (110501) as the name ROCm uses (gfx1151): major*10000 + minor*100 + step."""
+    if target_version <= 0:
+        return ""
+    major, rest = divmod(target_version, 10000)
+    minor, step = divmod(rest, 100)
+    return f"gfx{major}{minor}{step:x}"
+
+
+def _kfd_targets(root: str = "/sys") -> dict[str, str]:
+    """PCI slot -> gfx target, from the ROCm kernel driver's topology (AMD GPUs with /dev/kfd)."""
+    out: dict[str, str] = {}
+    base = os.path.join(root, "class", "kfd", "kfd", "topology", "nodes")
+    try:
+        nodes = os.listdir(base)
+    except OSError:
+        return out
+    for n in nodes:
+        props: dict[str, int] = {}
+        for line in _read(os.path.join(base, n, "properties")).splitlines():
+            k, _, v = line.partition(" ")
+            try:
+                props[k] = int(v)
+            except ValueError:
+                pass
+        gfx = gfx_name(props.get("gfx_target_version", 0))
+        if not gfx or not props.get("simd_count"):
+            continue  # a CPU node
+        loc, dom = props.get("location_id", 0), props.get("domain", 0)
+        slot = f"{dom:04x}:{loc >> 8:02x}:{(loc >> 3) & 0x1f:02x}.{loc & 0x7}"
+        out[slot] = gfx
+    return out
+
+
+def linux_gpus(root: str = "/sys") -> list[GPU]:
+    """GPUs from sysfs (/sys/class/drm): vendor, name, memory (amdgpu reports VRAM and GTT), gfx target."""
+    out: list[GPU] = []
+    seen: set[str] = set()
+    targets = _kfd_targets(root)
+    drm = os.path.join(root, "class", "drm")
+    try:
+        cards = sorted(c for c in os.listdir(drm) if re.fullmatch(r"card\d+", c))
+    except OSError:
+        return out
+    for card in cards:
+        dev = os.path.join(drm, card, "device")
+        slot = os.path.basename(os.path.realpath(dev))
+        if slot in seen:
+            continue
+        seen.add(slot)
+        if not _read(os.path.join(dev, "class")).startswith("0x03"):
+            continue  # not a display controller
+        vendor = PCI_VENDORS.get(_read(os.path.join(dev, "vendor")).lower())
+        if not vendor:
+            continue  # virtual adapters (virtio, VMware, Hyper-V)
+        device_id = _read(os.path.join(dev, "device"))
+        raw = _pci_name(slot, _read(os.path.join(dev, "vendor")), device_id)
+        m = re.search(r"\[(.+)\]", raw)        # "Navi 31 [Radeon RX 7900 XTX]" -> "Radeon RX 7900 XTX"
+        name = (m.group(1) if m else raw).strip()
+        brand = {"amd": "AMD", "nvidia": "NVIDIA", "intel": "Intel"}[vendor]
+        if not name:
+            name = f"{brand} GPU ({device_id})"
+        elif not name.lower().startswith(brand.lower()):
+            name = f"{brand} {name}"
+        vram = _read_int(os.path.join(dev, "mem_info_vram_total"))
+        gtt = _read_int(os.path.join(dev, "mem_info_gtt_total"))
+        vram_used = _read_int(os.path.join(dev, "mem_info_vram_used"))
+        integ = _is_integrated(name, vendor, vram) or (vendor == "amd" and 0 < vram <= 4 * GB and gtt > vram)
+        if vendor == "intel" and not integ and not vram:
+            vram = _read_int(os.path.join(dev, "lmem_total_bytes"))  # Arc (xe/i915)
+        g = GPU(name, vendor, vram, max(0, vram - vram_used), vram, integ, "", _gpu_bw(name, integ),
+                gtt=gtt, arch=targets.get(slot, ""), pci=slot)
+        out.append(g)
+    return out
+
+
+def _linux_cores() -> int:
+    pairs: set[tuple[str, str]] = set()
+    phys = core = ""
+    for line in _read("/proc/cpuinfo").splitlines():
+        k, _, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if k == "physical id":
+            phys = v
+        elif k == "core id":
+            core = v
+        elif not k and (phys or core):
+            pairs.add((phys, core))
+            phys = core = ""
+    if phys or core:
+        pairs.add((phys, core))
+    return len(pairs)
+
+
+def _linux_disk(path: str) -> tuple[str, float]:
+    """(kind, GB/s) of the disk holding path: NVMe SSD, SATA SSD or HDD."""
+    try:
+        st = os.stat(path)
+        dev = os.path.realpath(f"/sys/dev/block/{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
+    except OSError:
+        return "", 0.0
+    for _ in range(4):  # a partition's parent is the disk; dm/md devices: look at what they sit on
+        if os.path.exists(os.path.join(dev, "queue", "rotational")) and not os.path.exists(os.path.join(dev, "partition")):
+            break
+        slaves = os.path.join(dev, "slaves")
+        if os.path.isdir(slaves) and os.listdir(slaves):
+            dev = os.path.realpath(os.path.join(slaves, os.listdir(slaves)[0]))
+        else:
+            dev = os.path.dirname(dev)
+    name = os.path.basename(dev)
+    if _read(os.path.join(dev, "queue", "rotational")) == "1":
+        return "HDD", 0.15
+    if name.startswith("nvme"):
+        return "NVMe SSD", 3.5
+    if name.startswith(("sd", "vd", "xvd", "mmcblk")):
+        return "SATA SSD", 0.5
+    return "", 0.0
 
 
 # --------------------------------------------------------------------------- public
@@ -293,6 +475,10 @@ def _finish(base: Hardware, devs: list[dict]) -> Hardware:
             # carve-out is tiny the GPU borrows system RAM, so it shares the RAM budget.
             if g.dedicated >= 2 * GB:
                 cap = g.dedicated
+            elif g.gtt:
+                # Linux amdgpu: the GPU maps system RAM through GTT, up to the size the driver allows
+                # (raised with the amdgpu.gttsize / ttm.pages_limit kernel options on Ryzen AI Max machines)
+                cap, g.shares_ram = min(g.gtt, max(hw.ram_total - 4 * GB, hw.ram_total // 2)), True
             else:
                 cap, g.shares_ram = hw.ram_total // 2, True
             g.vram_total = cap
@@ -348,14 +534,28 @@ def _probe_machine() -> Hardware:
             hw.notes.append(f"windows probe failed: {e}")
     elif sys.platform.startswith("linux"):
         try:
-            hw.cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo")
+            info = _read("/proc/cpuinfo")
+            hw.cpu = next((l.split(":", 1)[1].strip() for l in info.splitlines()
                            if l.startswith("model name")), hw.cpu)
-            hw.avx2 = "avx2" in open("/proc/cpuinfo").read()
+            hw.avx2 = " avx2" in info or platform.machine().lower() in ("aarch64", "arm64")
+            hw.cores = _linux_cores() or hw.cores
+        except Exception:
+            pass
+        try:
+            reg_gpus = linux_gpus()
+        except Exception as e:  # probe must never crash the app
+            hw.notes.append(f"linux GPU probe failed: {e}")
+        try:
+            kind, gbs = _linux_disk(models_dir)
+            if kind:
+                hw.disk_kind, hw.ssd_gbs = kind, gbs
         except Exception:
             pass
 
     nv_thread.join(20)
     nv = nv_box.get("gpus") or []
+    for g in nv:  # nvidia-smi names the card; sysfs knows nothing nvidia-smi doesn't
+        g.pci = g.pci or next((r.pci for r in reg_gpus if r.vendor == "nvidia" and r.pci and r.pci.endswith(g.pci)), "")
     hw.gpus = nv + [g for g in reg_gpus if g.vendor != "nvidia" or not nv]
 
     if re.search(r"AI MAX|Strix Halo|M\d (Max|Ultra)", hw.cpu, re.I):
@@ -529,6 +729,18 @@ def nvidia_cuda_version() -> float:
         return 0.0
 
 
+# AMD GPUs vLLM's ROCm builds support (vLLM 0.35 docs): MI200/MI300/MI350, Radeon RX 7900 and RX 9000,
+# Ryzen AI Max / AI 300 (Strix Halo, Strix Point)
+VLLM_ROCM_ARCHS = {"gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1200", "gfx1201", "gfx1150", "gfx1151"}
+_VLLM_AMD_NAMES = r"RX\s*7900|RX\s*9\d{3}|R9700|MI\d{3}|W7900|8060S|8050S|890M|880M|Ryzen AI|Strix"
+
+
+def amd_vllm_ok(g: GPU) -> bool:
+    if g.arch.startswith("gfx"):
+        return g.arch in VLLM_ROCM_ARCHS
+    return bool(re.search(_VLLM_AMD_NAMES, g.name, re.I))
+
+
 def vendor_report(hw: Hardware) -> list[dict]:
     """Per-GPU check: vendor, memory, and what each engine can do with it."""
     win = sys.platform == "win32"
@@ -536,26 +748,45 @@ def vendor_report(hw: Hardware) -> list[dict]:
     out = []
     for g in hw.gpus:
         r = {"name": g.name, "vendor": g.vendor, "vram_gb": round(g.vram_total / GB, 1),
-             "integrated": g.integrated, "device": g.device, "bandwidth_gbs": g.bandwidth_gbs}
+             "integrated": g.integrated, "device": g.device, "bandwidth_gbs": g.bandwidth_gbs, "arch": g.arch}
         if g.vendor == "nvidia":
-            r["llamacpp"] = "cuda-13.5" if cuda >= 13 else "cuda-12.4"
+            cc = float(g.arch) if re.match(r"^\d+\.\d+$", g.arch or "") else 0.0
+            if win:
+                r["llamacpp"] = "cuda-13.5" if cuda >= 13 else "cuda-12.4" if cuda >= 12.4 else "vulkan"
+            else:
+                r["llamacpp"] = "cuda-13.5" if cuda >= 13 else "cuda-12.8" if cuda >= 12.8 else "vulkan"
+            r["llamacpp_alt"] = "vulkan" if r["llamacpp"] != "vulkan" else None
             r["driver"] = f"CUDA {cuda:g} driver" if cuda else "driver not detected (install the NVIDIA driver)"
-            r["vllm"] = ("supported via WSL2 or Docker" if win else "supported (CUDA)") if cuda >= 12 \
-                else "needs a CUDA 12+ driver"
-            r["vllm_ok"] = cuda >= 12
+            if cc and cc < 7.5:
+                r["vllm"], r["vllm_ok"] = f"needs compute capability 7.5 or newer (this GPU is {cc:g})", False
+            elif cuda >= 13:
+                r["vllm"], r["vllm_ok"] = ("supported through WSL2 or Docker" if win else "supported (CUDA 13)"), True
+            elif cuda >= 12.9:
+                r["vllm"] = ("supported through WSL2 or Docker (vLLM 0.32, the last CUDA 12 release)" if win
+                             else "supported with vLLM 0.32, the last CUDA 12 release; a newer driver gets the latest")
+                r["vllm_ok"] = True
+            else:
+                r["vllm"], r["vllm_ok"] = "needs a newer NVIDIA driver (CUDA 12.9 or 13)", False
+            r["vllm_cuda"] = 13 if cuda >= 13 else 12 if cuda >= 12.9 else 0
         elif g.vendor == "amd":
-            rdna = bool(re.search(r"RX\s*(7\d{3}|9\d{3})|R9700|MI\d{3}|W7\d{3}", g.name, re.I))
+            rdna = bool(re.search(r"RX\s*(7\d{3}|9\d{3})|R9700|MI\d{3}|W7\d{3}", g.name, re.I)) or \
+                g.arch.startswith(("gfx11", "gfx12", "gfx9"))
             r["llamacpp"] = "vulkan" if (g.integrated or win or not rdna) else "rocm"
-            r["llamacpp_alt"] = "rocm" if rdna else None
-            r["driver"] = "Adrenalin/Vulkan driver" if win else "amdgpu/ROCm"
-            r["vllm"] = ("Linux + ROCm only (not WSL2/Windows)" if win else "supported (ROCm)") if rdna and not g.integrated \
-                else "not supported on this GPU; use llama.cpp"
-            r["vllm_ok"] = rdna and not g.integrated and not win
+            r["llamacpp_alt"] = "rocm" if rdna or (not win and g.arch in VLLM_ROCM_ARCHS) else None
+            r["driver"] = "Adrenalin/Vulkan driver" if win else "amdgpu (Mesa Vulkan / ROCm)"
+            ok = amd_vllm_ok(g)
+            if win:
+                r["vllm"] = "Linux only (vLLM's ROCm builds don't run on Windows or WSL2)" if ok \
+                    else "not supported on this GPU; use llama.cpp"
+            else:
+                r["vllm"] = f"supported (ROCm{', ' + g.arch if g.arch else ''})" if ok \
+                    else "not supported on this GPU; use llama.cpp"
+            r["vllm_ok"] = ok and not win
         elif g.vendor == "intel":
             arc = not g.integrated
-            r["llamacpp"] = "sycl" if arc else "vulkan"
-            r["llamacpp_alt"] = "vulkan" if arc else None
-            r["driver"] = "Intel Arc/oneAPI driver"
+            r["llamacpp"] = "sycl" if arc and win else "vulkan"
+            r["llamacpp_alt"] = ("vulkan" if win else "sycl") if arc else None
+            r["driver"] = "Intel Arc/oneAPI driver" if win else "Intel xe/i915 (Mesa Vulkan)"
             r["vllm"] = ("Linux + Intel XPU only" if win else "supported (XPU)") if arc \
                 else "not supported on integrated graphics; use llama.cpp"
             r["vllm_ok"] = arc and not win

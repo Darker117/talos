@@ -42,6 +42,8 @@ CHANNELS: dict[str, dict[str, Any]] = {
             "about": "preview builds of the dev branch · private, needs a GitHub token with access"},
 }
 ASSET_RE = re.compile(r"^TalosSetup-[\w.\-]+\.exe$", re.I)
+WHEEL_RE = re.compile(r"^talos-[\w.\-+]+-py3-none-any\.whl$", re.I)   # Linux: install.sh installs this
+LINUX = sys.platform.startswith("linux")
 VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?$")
 CHECK_EVERY = 6 * 3600
 TOKEN_TTL = 600
@@ -68,7 +70,7 @@ def build_info() -> dict[str, Any]:
     except (OSError, ValueError):
         b = {}
     b.setdefault("version", __version__)
-    b.setdefault("channel", "main" if paths.frozen() else "source")
+    b.setdefault("channel", "main" if paths.installed() else "source")
     b.setdefault("build", 0)
     b.setdefault("commit", "")
     return b
@@ -187,7 +189,8 @@ def latest_release(chan: str, tok: str | None) -> dict[str, Any] | None:
         rel = max(rels, key=lambda r: vkey(r["tag_name"])) if rels else None
     if not rel:
         return None
-    asset = next((a for a in rel.get("assets", []) if ASSET_RE.match(a.get("name", ""))), None)
+    want = WHEEL_RE if LINUX else ASSET_RE
+    asset = next((a for a in rel.get("assets", []) if want.match(a.get("name", ""))), None)
     return {
         "version": rel["tag_name"].lstrip("v"), "tag": rel["tag_name"], "name": rel.get("name") or rel["tag_name"],
         "notes": (rel.get("body") or "")[:4000], "published": rel.get("published_at"), "url": rel.get("html_url"),
@@ -249,7 +252,7 @@ def status() -> dict[str, Any]:
         "state": st["state"], "error": st["error"], "checked": st["checked"], "available": st["available"],
         "latest": st["latest"], "progress": st["progress"],
         "downgrade": bool(st["latest"] and vkey(st["latest"]["version"]) < vkey(b["version"])),
-        "can_install": paths.frozen() and sys.platform == "win32",
+        "can_install": (paths.frozen() and sys.platform == "win32") or bool(paths.linux_install()),
         "token_source": src, "token_source_text": TOKEN_SOURCES.get(src or "", ""),
     }
 
@@ -313,12 +316,13 @@ def download(rel: dict[str, Any], tok: str | None) -> Path:
     if dg.startswith("sha256:") and h.hexdigest() != dg[7:].lower():
         part.unlink(missing_ok=True)
         raise UpdateError("the download doesn't match the checksum GitHub published for it, so nothing was installed")
+    wheel = dest.suffix == ".whl"
     with open(part, "rb") as f:
-        if f.read(2) != b"MZ":
+        if f.read(2) != (b"PK" if wheel else b"MZ"):
             part.unlink(missing_ok=True)
-            raise UpdateError("the download isn't a Windows installer, so nothing was installed")
+            raise UpdateError(f"the download isn't a {'Talos package' if wheel else 'Windows installer'}, so nothing was installed")
     part.replace(dest)
-    for old in updates_dir().glob("TalosSetup-*.exe"):
+    for old in [*updates_dir().glob("TalosSetup-*.exe"), *updates_dir().glob("talos-*.whl")]:
         if old != dest:
             old.unlink(missing_ok=True)
     return dest
@@ -331,6 +335,8 @@ def _ps(s: str) -> str:
 def install(setup: Path, relaunch: bool = True, wait_pid: int | None = None) -> Path:
     """Start a hidden helper that waits for this process to exit, runs the installer silently and
     (optionally) starts Talos again. Returns the helper script's path."""
+    if LINUX and paths.linux_install():
+        return install_linux(setup, relaunch, wait_pid)
     if not paths.frozen():
         raise UpdateError("this copy of Talos runs from source: update it with git pull")
     if sys.platform != "win32":
@@ -370,6 +376,60 @@ def install(setup: Path, relaunch: bool = True, wait_pid: int | None = None) -> 
                       f"yourself: {setup}")
 
 
+def _relaunch_cmd(root: Path) -> list[str] | None:
+    """What to start again after an update on Linux: the window, or the server, as it was running."""
+    me = Path(sys.argv[0]).name if sys.argv else ""
+    if me == "talos" or (len(sys.argv) > 1 and sys.argv[1] == "desktop"):
+        return [str(root / "venv" / "bin" / "talos")]
+    if "serve" in sys.argv[1:]:
+        return [str(root / "venv" / "bin" / "talos-cli"), *sys.argv[sys.argv.index("serve"):]]
+    return None   # a chat in a terminal: the user starts it again
+
+
+def install_linux(wheel: Path, relaunch: bool = True, wait_pid: int | None = None) -> Path:
+    """Like the Windows helper: wait for Talos to exit, reinstall it into its own venv with uv, start it again."""
+    import shlex
+    li = paths.linux_install()
+    if not li:
+        raise UpdateError("this copy of Talos wasn't installed with install.sh: update it the way you installed it")
+    root = Path(li["root"])
+    uv, py = root / "bin" / "uv", root / "venv" / "bin" / "python"
+    if not uv.exists() or not py.exists():
+        raise UpdateError(f"Talos's install folder {root} is incomplete: run install.sh again")
+    log = paths.logs_dir() / "update.log"
+    script = updates_dir() / "apply-update.sh"
+    started = updates_dir() / "apply-update.started"
+    started.unlink(missing_ok=True)
+    again = _relaunch_cmd(root) if relaunch else None
+    q = shlex.quote
+    env = (f"UV_PYTHON_INSTALL_DIR={q(str(root / 'python'))} UV_CACHE_DIR={q(str(root / 'cache'))} "
+           "UV_PYTHON_PREFERENCE=only-managed UV_NO_CONFIG=1")
+    record = ("import json,sys; from talos.update import build_info; p=sys.argv[1]; d=json.load(open(p)); "
+              "d['version']=build_info()['version']; json.dump(d, open(p,'w'))")
+    script.write_text("\n".join([
+        "#!/bin/sh",
+        "# Written by Talos: finish an update once Talos has exited.",
+        f"echo $$ > {q(str(started))}",
+        f"i=0; while kill -0 {int(wait_pid or os.getpid())} 2>/dev/null && [ $i -lt 240 ]; do sleep 0.5; i=$((i+1)); done",
+        "sleep 1",
+        f"if env {env} {q(str(uv))} pip install --quiet --python {q(str(py))} --reinstall-package talos {q(str(wheel))} >> {q(str(log))} 2>&1; then",
+        f"  {q(str(py))} -c {q(record)} {q(str(root / 'talos-install.json'))} >> {q(str(log))} 2>&1",
+        "else",
+        f"  command -v notify-send >/dev/null && notify-send -a Talos 'Talos update failed' 'Details: {log}'",
+        "fi",
+        f"{' '.join(q(c) for c in again)} > /dev/null 2>&1 &" if again else ":",
+        "",
+    ]), encoding="utf-8")
+    subprocess.Popen(["sh", str(script)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, cwd=str(updates_dir()))
+    for _ in range(100):  # Talos only closes once the helper is really running
+        if started.exists():
+            return script
+        time.sleep(0.15)
+    raise UpdateError(f"the update helper didn't start, so Talos stays open. Install it yourself: {uv} pip install "
+                      f"--python {py} {wheel}")
+
+
 def _apply(relaunch: bool) -> None:
     try:
         st = check()
@@ -393,7 +453,7 @@ def _apply(relaunch: bool) -> None:
 
 
 def start_install(relaunch: bool = True) -> dict[str, Any]:
-    if not paths.frozen():
+    if not paths.installed():
         raise UpdateError("this copy of Talos runs from source: update it with git pull")
     with _lock:
         if STATE["state"] in ("checking", "downloading", "installing"):
@@ -405,7 +465,7 @@ def start_install(relaunch: bool = True) -> dict[str, Any]:
 
 def start_background() -> None:
     """Check once shortly after start, then every 6 hours. Never installs by itself."""
-    if not config.get("update_check") or not (paths.frozen() or os.environ.get("TALOS_UPDATE_CHECK")):
+    if not config.get("update_check") or not (paths.installed() or os.environ.get("TALOS_UPDATE_CHECK")):
         return
 
     def loop() -> None:

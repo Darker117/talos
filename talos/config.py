@@ -23,6 +23,7 @@ DEFAULTS: dict[str, Any] = {
     "server_lan": False,         # listen on the local network instead of this PC only
     "server_auth": False,        # require server_key
     "server_key": "",            # its own key: never unlocks the management API
+    "server_users": [],          # people with their own key: {id, name, hash, hint, created, enabled}
     "server_cors": False,        # let browser / Electron apps on other origins call it
     "server_jit": True,          # a request naming an installed model loads it
     "server_idle_ttl": 60,       # minutes before an idle just-in-time model is unloaded (0 = never)
@@ -52,13 +53,17 @@ DEFAULTS: dict[str, Any] = {
     # serving
     "engine": "llamacpp",        # llamacpp (tiered, any hardware) | vllm (multi-user, GPU servers)
     "users": 1,                  # concurrent requests to serve (llama.cpp slots / vLLM max-num-seqs)
-    "vllm_launcher": "auto",     # auto | native | wsl | docker | external
+    "vllm_launcher": "auto",     # auto | managed | native | wsl | docker | external
     "vllm_url": "",              # external vLLM server, e.g. http://gpu-box:8000
     "vllm_wsl_distro": "",       # empty = default WSL distro
     "vllm_image": "",            # empty = vendor default (vllm/vllm-openai, rocm/vllm)
     "vllm_gpu_util": 0.90,
     "vllm_kv_fp8": False,
     "vllm_trust_remote_code": False,
+    "vllm_extra_args": "",       # more `vllm serve` flags, e.g. --tool-call-parser hermes --enable-auto-tool-choice
+    "vllm_cpu_kv_gb": 4,         # KV cache size for vLLM's CPU build
+    "vllm_max_seqs": 0,          # most requests vLLM runs at once; 0 = vLLM decides from the memory it has
+    "notify": True,              # desktop notifications (Linux: notify-send -> mako/dunst/swaync)
     # generation defaults
     "temperature": None,         # None = model card default
     "system_prompt": "",
@@ -129,4 +134,5 @@ def public_view() -> dict[str, Any]:
     cfg["github_token"] = ("…" + gt[-4:]) if gt else ""
     cfg["github_token_set"] = bool(gt)
     cfg["models_dir_resolved"] = str(models_dir())
+    cfg.pop("server_users", None)  # people's keys (hashed) live behind /api/users only
     return cfg

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -29,6 +30,27 @@ def app_dir() -> Path:
 
 def frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
+
+
+def linux_install() -> dict | None:
+    """The Linux installer's record (talos-app/talos-install.json, next to the venv Talos runs from), if this
+    copy came from install.sh. Such copies update themselves like the Windows app does."""
+    if not sys.platform.startswith("linux"):
+        return None
+    f = Path(sys.prefix).resolve().parent / "talos-install.json"
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    d["root"] = str(f.parent)
+    return d
+
+
+def installed() -> bool:
+    """Installed by Talos's own installer (Windows wizard or install.sh), not run from a source checkout."""
+    return frozen() or linux_install() is not None
 
 
 def install_dir() -> Path:

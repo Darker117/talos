@@ -6,7 +6,10 @@ with ok False and no `fixed` needs the user, and its detail says what to do.
 
 from __future__ import annotations
 
+import glob
+import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +30,10 @@ def run(fix: bool = True, engine: Any = None, downloads: Any = None) -> list[dic
     b = backend.active()
     if not b:
         fixed = None
-        if fix and not backend.install_status()["active"]:
+        ist = backend.install_status()
+        if ist["active"]:
+            fixed = f"downloading llama.cpp ({ist['variant']}) now; it takes a minute"
+        elif fix:
             backend.install(rec)
             fixed = f"downloading llama.cpp ({rec}) now; it takes a minute"
         add("Engine", False, "llama.cpp is not installed", fixed)
@@ -37,7 +43,12 @@ def run(fix: bool = True, engine: Any = None, downloads: Any = None) -> list[dic
             ver = backend.version(b["exe"])
         except Exception:
             pass
-        if ver:
+        missing = backend.missing_libs(b["exe"])
+        if missing:
+            hint = backend.install_hint(missing)
+            add("Engine", False, f"llama.cpp {b['variant']} needs {', '.join(missing)}, which this PC doesn't have"
+                + (f": {hint}" if hint else ""))
+        elif ver:
             add("Engine", True, f"llama.cpp {b['variant']} {ver}")
         elif b["source"] == "custom":
             fixed = None
@@ -133,10 +144,26 @@ def run(fix: bool = True, engine: Any = None, downloads: Any = None) -> list[dic
         else:
             add("Model", True, "no model loaded" if st["state"] == "idle" else st["state"])
 
+    # 7b. Linux: what the GPU engines need from the system
+    if sys.platform.startswith("linux"):
+        vk = bool(glob.glob("/usr/lib*/libvulkan.so.1") + glob.glob("/usr/lib/*/libvulkan.so.1"))
+        add("Vulkan", vk, "Vulkan loader found" if vk else
+            "no Vulkan loader: AMD and Intel GPUs need it (Debian/Ubuntu: libvulkan1 mesa-vulkan-drivers · "
+            "Fedora: vulkan-loader · Arch: vulkan-icd-loader)")
+        if os.path.exists("/dev/kfd"):
+            ok_kfd = os.access("/dev/kfd", os.R_OK | os.W_OK)
+            add("ROCm access", ok_kfd, "this user can use the AMD compute driver" if ok_kfd else
+                "this user can't open /dev/kfd (ROCm and vLLM need it): sudo usermod -aG render,video $USER, then log out and in")
+        dri = [d for d in glob.glob("/dev/dri/renderD*")   # real GPUs only (not WSL's or a VM's virtual device)
+               if os.path.exists(f"/sys/class/drm/{os.path.basename(d)}/device/vendor")]
+        if dri and not any(os.access(d, os.R_OK | os.W_OK) for d in dri):
+            add("GPU access", False, "this user can't open the GPU (/dev/dri): sudo usermod -aG render,video $USER, "
+                                     "then log out and in")
+
     # 8. Talos itself is current (never installs here: /update does that when you say so)
     from . import update
     b = update.build_info()
-    if not paths.frozen():
+    if not paths.installed():
         add("Talos", True, f"{b['version']} running from source (git pull updates it)")
     else:
         try:

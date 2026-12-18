@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import string
+import sys
 import threading
 import time
 from pathlib import Path
@@ -56,21 +57,40 @@ def hf_cache_dirs() -> list[Path]:
     return out + [home / ".cache" / "huggingface" / "hub"]
 
 
+def _xdg(name: str, default: str) -> Path:
+    return Path(os.environ.get(name) or _home() / default)
+
+
 def jan_dirs() -> list[Path]:
     home = _home()
     appdata = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
-    return [appdata / "Jan" / "data" / "models", appdata / "Jan" / "data" / "llamacpp" / "models",
-            home / "jan" / "models"]
+    out = [appdata / "Jan" / "data" / "models", appdata / "Jan" / "data" / "llamacpp" / "models",
+           home / "jan" / "models"]
+    if os.name != "nt":  # Linux: ~/.config/Jan/data (newer) or ~/.local/share/Jan/data
+        for base in (_xdg("XDG_CONFIG_HOME", ".config"), _xdg("XDG_DATA_HOME", ".local/share")):
+            out += [base / "Jan" / "data" / "models", base / "Jan" / "data" / "llamacpp" / "models"]
+    return out
 
 
 def gpt4all_dirs() -> list[Path]:
     home = _home()
     local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
-    return [local / "nomic.ai" / "GPT4All"]
+    out = [local / "nomic.ai" / "GPT4All"]
+    if os.name != "nt":
+        out.append(_xdg("XDG_DATA_HOME", ".local/share") / "nomic.ai" / "GPT4All")
+    return out
 
 
 def ollama_dir() -> Path:
-    return Path(os.environ.get("OLLAMA_MODELS") or _home() / ".ollama" / "models")
+    if os.environ.get("OLLAMA_MODELS"):
+        return Path(os.environ["OLLAMA_MODELS"])
+    own = _home() / ".ollama" / "models"
+    # Linux's install script runs Ollama as a system service with its models under the ollama user
+    system = Path("/usr/share/ollama/.ollama/models")
+    if os.name != "nt" and not (own / "manifests").is_dir() and (system / "manifests").is_dir() \
+            and not os.environ.get("TALOS_FINDER_HOME"):
+        return system
+    return own
 
 
 SOURCES: list[tuple[str, Any, int]] = [  # (app name, folders, how deep to look)
@@ -310,8 +330,33 @@ def locate(name: str, size: int | None = None, budget: float = 8.0) -> str | Non
     return None
 
 
+def _pick_file_linux() -> str | None:
+    """The desktop's own Open dialog on Linux: zenity (GNOME, Xfce...) or kdialog (KDE)."""
+    import shutil
+    import subprocess
+    start = str(_home() / "Downloads") if (_home() / "Downloads").is_dir() else str(_home())
+    if os.environ.get("XDG_CURRENT_DESKTOP", "").upper().find("KDE") >= 0 and shutil.which("kdialog"):
+        cmds = [["kdialog", "--title", "Open a GGUF model", "--getopenfilename", start, "GGUF models (*.gguf)"]]
+    else:
+        cmds = []
+    if shutil.which("zenity"):
+        cmds.append(["zenity", "--file-selection", "--title=Open a GGUF model", f"--filename={start}/",
+                     "--file-filter=GGUF models | *.gguf", "--file-filter=All files | *"])
+    if shutil.which("kdialog") and not cmds:
+        cmds.append(["kdialog", "--title", "Open a GGUF model", "--getopenfilename", start, "GGUF models (*.gguf)"])
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=900)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        return r.stdout.strip() or None
+    return None
+
+
 def pick_file() -> str | None:
-    """Windows' own Open dialog, on top of the Talos window. Returns the chosen path or None."""
+    """The system's own Open dialog, on top of the Talos window. Returns the chosen path or None."""
+    if sys.platform.startswith("linux"):
+        return _pick_file_linux()
     if os.name != "nt":
         return None
     import subprocess

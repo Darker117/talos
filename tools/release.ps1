@@ -56,12 +56,17 @@ $sha = (git rev-parse HEAD).Trim()
 & (Join-Path $Root "build.ps1") -Channel $Channel -Build $build -Commit $sha
 $exe = Join-Path $Root "dist\TalosSetup-$ver.exe"
 if (-not (Test-Path $exe)) { throw "the build did not produce $exe" }
+# Linux: the wheel install.sh installs, and install.sh itself (curl .../releases/latest/download/install.sh | sh)
+$whl = Get-ChildItem (Join-Path $Root "dist") -Filter "talos-*-py3-none-any.whl" | Select-Object -First 1
+if (-not $whl) { throw "the build did not produce the Linux package" }
+$sh = Join-Path $Root "installer\linux\install.sh"
+$assets = @($exe, $whl.FullName, $sh)
 
 if ($Channel -eq "main") {
-    gh release create $tag $exe --repo $repo --target $sha --title "Talos $ver" --generate-notes --latest
+    gh release create $tag @assets --repo $repo --target $sha --title "Talos $ver" --generate-notes --latest
 } else {
     $subject = (git log -1 --pretty=%s).Trim()
-    gh release create $tag $exe --repo $repo --target $sha --title "Talos $ver" --prerelease `
+    gh release create $tag @assets --repo $repo --target $sha --title "Talos $ver" --prerelease `
         --notes "Dev build $ver from $($sha.Substring(0, 7)): $subject"
     $old = gh release list --repo $repo --limit 100 --json tagName,isPrerelease,createdAt | ConvertFrom-Json |
         Where-Object { $_.isPrerelease } | Sort-Object createdAt -Descending | Select-Object -Skip 10
