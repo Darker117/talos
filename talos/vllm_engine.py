@@ -40,6 +40,9 @@ DOCKER_IMAGES = {"nvidia": "vllm/vllm-openai:latest", "amd": "vllm/vllm-openai-r
 CONTAINER = "talos-vllm"
 MANAGED_DIRNAME = "vllm"        # under Talos's data folder on Linux; ~/.local/share/talos-vllm inside WSL
 STATUS_FILE = "talos-vllm.json"
+NIGHTLY_INDEX = "https://wheels.vllm.ai/nightly"             # CUDA 13 builds of vLLM's main branch
+ROCM_NIGHTLY_INDEX = "https://wheels.vllm.ai/rocm/nightly"   # one folder per ROCm version (rocm101/, ...)
+NIGHTLY_TARGETS = ("cuda13", "rocm")                         # the builds vLLM publishes every night
 
 TARGETS: dict[str, dict[str, str]] = {
     "cuda13": {"label": "NVIDIA, CUDA 13", "python": "3.12"},
@@ -185,11 +188,14 @@ def detect() -> dict[str, Any]:
     out: dict[str, Any] = {"gpus": report, "native": None, "wsl": None, "docker": None, "managed": None,
                            "external": config.get("vllm_url") or None, "platform": sys.platform,
                            "target": pick_target(report), "targets": {k: v["label"] for k, v in TARGETS.items()},
-                           "setup": setup_status(), "place": place.dir() if place.ok else None}
+                           "setup": setup_status(), "place": place.dir() if place.ok else None,
+                           "channel": config.get("vllm_channel") or "release", "nightly_targets": list(NIGHTLY_TARGETS)}
     try:
         out["managed"] = managed_status(place)
     except Exception:
         out["managed"] = None
+    if out["managed"]:
+        out["channel"] = out["managed"].get("channel") or "release"
     exe = shutil.which("vllm")
     if exe:
         code, text = _run([exe, "--version"], 60)
@@ -293,8 +299,60 @@ def _cpu_wheel(version: str, machine: str) -> str:
     raise RuntimeError(f"vLLM {version} has no CPU build for {arch}")
 
 
-def pip_args(target: str, version: str, machine: str = "x86_64") -> list[str]:
-    """What `uv pip install` gets for each build (from vLLM's install docs for 0.35)."""
+def _version_key(v: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", v.split("+")[0]))
+
+
+def _index_wheels(url: str, python: str = "") -> list[str]:
+    """vLLM versions a wheel index has (a PEP 503 page), newest last; `python` (3.14) keeps the wheels built
+    for that Python (or for every Python: abi3)."""
+    with net.open_url(url.rstrip("/") + "/vllm/", timeout=30) as r:
+        page = r.read().decode("utf-8", "replace")
+    tag = "cp" + python.replace(".", "")
+    found = set()
+    for name in re.findall(r">\s*(vllm-[^<\s]+\.whl)\s*<", page):
+        parts = name[:-4].replace("%2B", "+").split("-")
+        if len(parts) >= 5 and (not python or parts[2] == tag or parts[3] == "abi3"):
+            found.add(parts[1])
+    return sorted(found, key=_version_key)
+
+
+def nightly(target: str) -> tuple[str, str]:
+    """(index URL, version) of the newest nightly build of vLLM for this target.
+
+    Models newer than the last vLLM release need one: vLLM says so in the model's recipe."""
+    if target not in NIGHTLY_TARGETS:
+        raise RuntimeError(f"vLLM has no nightly build for {TARGETS.get(target, {}).get('label', target)}; "
+                           f"nightly builds exist for {' and '.join(TARGETS[t]['label'] for t in NIGHTLY_TARGETS)}")
+    py = TARGETS[target]["python"]
+    if target == "cuda13":
+        versions = _index_wheels(NIGHTLY_INDEX)
+        if not versions:
+            raise RuntimeError(f"no nightly build of vLLM at {NIGHTLY_INDEX}")
+        return NIGHTLY_INDEX, versions[-1]
+    with net.open_url(ROCM_NIGHTLY_INDEX + "/", timeout=30) as r:
+        folders = re.findall(r'href="(rocm\d+)/"', r.read().decode("utf-8", "replace"))
+    best: tuple[str, str] | None = None
+    for f in folders:   # each ROCm version has its own index; take the one with the newest vLLM for this Python
+        try:
+            versions = _index_wheels(f"{ROCM_NIGHTLY_INDEX}/{f}", py)
+        except OSError:
+            continue
+        if versions and (best is None or _version_key(versions[-1]) > _version_key(best[1])):
+            best = (f"{ROCM_NIGHTLY_INDEX}/{f}/", versions[-1])
+    if not best:
+        raise RuntimeError(f"no nightly ROCm build of vLLM for Python {py} at {ROCM_NIGHTLY_INDEX}")
+    return best
+
+
+def pip_args(target: str, version: str, machine: str = "x86_64", nightly_index: str = "") -> list[str]:
+    """What `uv pip install` gets for each build (from vLLM's install docs for 0.35).
+
+    nightly_index: install `version` from that index (see nightly()) in place of the release."""
+    if nightly_index:
+        # the exact version: a pre-release is only installed when it is asked for by name
+        args = [f"vllm=={version}", "--extra-index-url", nightly_index]
+        return args + ["--torch-backend=auto"] if target == "cuda13" else args
     if target == "cuda13":
         return [f"vllm=={version}", "--torch-backend=auto"]
     if target == "cuda12":
@@ -312,14 +370,34 @@ def pip_args(target: str, version: str, machine: str = "x86_64") -> list[str]:
     raise ValueError(f"unknown vLLM build {target}")
 
 
+def uv_refused_wheel(log: str) -> str | None:
+    """The package (name==version) uv gave up on because one of its commands has a name uv calls invalid."""
+    if not re.search(r"(?i)invalid (entry point|console script|script) name|entry point name", log):
+        return None
+    m = re.search(r"\(([A-Za-z0-9_.\-]+==[^)\s]+)\)", log) or re.search(r"`([A-Za-z0-9_.\-]+==[^`\s]+)`", log)
+    return m.group(1) if m else None
+
+
+def _index_args(args: list[str]) -> list[str]:
+    """The package indexes among uv's arguments, in the form pip takes them."""
+    out: list[str] = []
+    for i, a in enumerate(args):
+        if a in ("--extra-index-url", "--find-links", "--index-url") and i + 1 < len(args):
+            out += [a, args[i + 1]]
+    return out
+
+
 NEED_GB = {"cuda13": 25, "cuda12": 25, "rocm": 40, "xpu": 25, "cpu": 8}
 
 _SIZE = re.compile(r"Downloading\s+(\S+)\s+\(([\d.]+)\s*([KMG]i?B)\)")
 _UNIT = {"KIB": 1024, "KB": 1000, "MIB": 1024 ** 2, "MB": 1000 ** 2, "GIB": 1024 ** 3, "GB": 1000 ** 3}
 
 
-def start_setup(target: str | None = None) -> dict[str, Any]:
-    """Install vLLM for this GPU into Talos's own folder (in WSL on Windows), in the background."""
+def start_setup(target: str | None = None, channel: str | None = None) -> dict[str, Any]:
+    """Install vLLM for this GPU into Talos's own folder (in WSL on Windows), in the background.
+
+    channel: "release" (the newest release) or "nightly" (the newest build of vLLM's main branch, for models
+    that came out after the last release); None keeps the one chosen before."""
     with _setup_lock:
         if SETUP["active"]:
             return setup_status()
@@ -327,13 +405,13 @@ def start_setup(target: str | None = None) -> dict[str, Any]:
                      bytes=0, need=0, fixes=[], steps=[{"key": k, "label": v, "state": "pending", "detail": ""}
                                                          for k, v in STEP_NAMES])
         SETUP["log"].clear()
-    threading.Thread(target=_setup_guard, args=(target,), daemon=True, name="talos-vllm-setup").start()
+    threading.Thread(target=_setup_guard, args=(target, channel), daemon=True, name="talos-vllm-setup").start()
     return setup_status()
 
 
-def _setup_guard(target: str | None) -> None:
+def _setup_guard(target: str | None, channel: str | None = None) -> None:
     try:
-        _setup_worker(target)
+        _setup_worker(target, channel)
     except Exception as e:
         with _setup_lock:
             SETUP["error"] = str(e) or type(e).__name__
@@ -368,8 +446,11 @@ def _stream(cmd: list[str], env: dict[str, str] | None, on_line=None, timeout: f
     return p.wait()
 
 
-def _setup_worker(target: str | None) -> None:
+def _setup_worker(target: str | None, channel: str | None = None) -> None:
     place = Place()
+    channel = channel or config.get("vllm_channel") or "release"
+    if channel not in ("release", "nightly"):
+        raise RuntimeError(f"unknown vLLM channel {channel}")
     hw = hardware.probe()
     report = hardware.vendor_report(hw)
     # ---- 1. GPU, driver, disk
@@ -402,8 +483,13 @@ def _setup_worker(target: str | None) -> None:
     if free and free < need:
         raise RuntimeError(f"vLLM and PyTorch need about {NEED_GB[target]} GB; {place.dir()} has "
                            f"{free / GB:.0f} GB free")
-    version = CUDA12_VLLM if target == "cuda12" else latest_version()
-    _step("check", "done", f"{TARGETS[target]['label']} · vLLM {version if target != 'rocm' else 'newest ROCm build'}"
+    nightly_index = ""
+    if channel == "nightly":
+        nightly_index, version = nightly(target)
+    else:
+        version = CUDA12_VLLM if target == "cuda12" else latest_version()
+    what = f"nightly {version}" if nightly_index else version if target != "rocm" else "newest ROCm build"
+    _step("check", "done", f"{TARGETS[target]['label']} · vLLM {what}"
                            f" · {free / GB:.0f} GB free" + (f" · WSL {place.distro}" if place.wsl else ""))
 
     # ---- 2. uv
@@ -440,7 +526,7 @@ def _setup_worker(target: str | None) -> None:
     _step("python", "done", f"Python {py} in {venv}")
 
     # ---- 4. vLLM + PyTorch for this GPU
-    args = pip_args(target, version, machine)
+    args = pip_args(target, version, machine, nightly_index)
     _step("vllm", "active", "resolving packages")
     python = place.join("venv", "bin", "python")
     sizes: dict[str, int] = {}
@@ -461,12 +547,27 @@ def _setup_worker(target: str | None) -> None:
             SETUP["bytes"] = sum(v for k, v in sizes.items() if k in got)
 
     rc = 1
-    for attempt in range(2):  # one retry: a dropped connection mid-download is the usual failure
+    dropped = False
+    by_pip: set[str] = set()
+    while True:
         rc = _stream(place.cmd([uv, "pip", "install", "--python", python, *args], uv_env), place.env(uv_env), on_line)
         if rc == 0:
             break
         tail = "\n".join(list(SETUP["log"])[-15:])
-        if attempt == 0 and re.search(r"(?i)timed out|connection|reset by peer|temporar|network|503|502", tail):
+        wheel = uv_refused_wheel(tail)
+        if wheel and wheel not in by_pip:
+            # uv won't install a wheel whose commands have names it calls invalid (rocm-sdk-core: "amdclang++").
+            # pip installs it; uv then finds it there and carries on with the rest
+            by_pip.add(wheel)
+            with _setup_lock:
+                SETUP["fixes"].append(f"uv refused {wheel}; installed it with pip")
+            _step("vllm", "active", f"installing {wheel} with pip")
+            if _stream(place.cmd([python, "-m", "pip", "install", "--no-deps", wheel, *_index_args(args)], uv_env),
+                       place.env(uv_env), on_line) == 0:
+                continue
+            break
+        if not dropped and re.search(r"(?i)timed out|connection|reset by peer|temporar|network|503|502", tail):
+            dropped = True  # one retry: a dropped connection mid-download is the usual failure
             with _setup_lock:
                 SETUP["fixes"].append("the download dropped; trying again")
             continue
@@ -495,7 +596,7 @@ def _setup_worker(target: str | None) -> None:
              "'xpu':bool(getattr(torch,'xpu',None) and torch.xpu.is_available())};"
              "d['name']=torch.cuda.get_device_name(0) if d['cuda'] else '';sys.stdout.write(json.dumps(d))")
     def ask_torch() -> dict[str, Any]:
-        cenv = _cpu_env(place, target)
+        cenv = target_env(place, target)
         code, text = _run(place.cmd([python, "-c", probe], cenv), 600, env=place.env(cenv))
         try:
             return json.loads(text.strip().splitlines()[-1])
@@ -519,7 +620,18 @@ def _setup_worker(target: str | None) -> None:
                            + gpu_access_hint(target, place))
     # vLLM's compiled kernels load system libraries (the CPU build: libnuma). vLLM itself only warns when one is
     # missing and then fails much later with an unrelated-looking error, so check here and say what to install.
-    cenv = _cpu_env(place, target)
+    cenv = target_env(place, target)
+    if target != "cpu":
+        # PyTorch seeing the GPU isn't the whole story: vLLM picks its platform its own way (on ROCm by asking the
+        # AMD SMI library), and "Failed to infer device type" at the first model is a poor place to find out
+        code, text = _run(place.cmd([python, "-c", "from vllm.platforms import current_platform as p;import sys;"
+                                                   "sys.stdout.write('\\nplatform=' + str(p.device_type or ''))"], cenv),
+                          600, env=place.env(cenv))
+        found = re.search(r"platform=(\w*)", text or "")
+        if code != 0 or not found or not found.group(1):
+            raise RuntimeError(f"vLLM is installed and PyTorch {info.get('torch')} sees the GPU, but vLLM itself "
+                               f"can't tell which GPU platform this is. " + gpu_access_hint(target, place)
+                               + f"\n{(text or '').strip()[-300:]}")
     code, text = _run(place.cmd([python, "-c", "import vllm._C"], cenv), 300, env=place.env(cenv))
     m = backend.MISSING_LIB.search(text or "")
     build = {"cuda13": "CUDA 13", "cuda12": "CUDA 12", "rocm": "ROCm", "xpu": "Intel XPU", "cpu": "CPU"}.get(target, target)
@@ -533,7 +645,7 @@ def _setup_worker(target: str | None) -> None:
                 "a system library", "a C++ compiler (vLLM builds its CPU kernels when it starts), which"))
     detail = (f"{info.get('name') or 'GPU'} · PyTorch {info.get('torch')}" if sees else f"CPU · PyTorch {info.get('torch')}")
     status = {"target": target, "version": installed, "python": py, "installed": time.time(), "torch": info.get("torch"),
-              "gpu": info.get("name") or "", "machine": machine}
+              "gpu": info.get("name") or "", "machine": machine, "channel": channel}
     blob = json.dumps(status)
     if place.wsl:
         code, text = _run(place.cmd(["sh", "-c", f"printf %s {shlex.quote(blob)} > {shlex.quote(place.join(STATUS_FILE))}"]), 60)
@@ -544,8 +656,26 @@ def _setup_worker(target: str | None) -> None:
     _step("verify", "done", detail)
     if config.get("vllm_launcher") in ("native", "wsl"):
         config.update({"vllm_launcher": "auto"})  # use the vLLM Talos just set up
+    if config.get("vllm_channel") != channel:
+        config.update({"vllm_channel": channel})   # "Reinstall" keeps the channel
     with _setup_lock:
         SETUP["done"] = True
+
+
+def too_old_message(launcher: str | None = None) -> str:
+    """vLLM (or the Transformers inside it) doesn't know this model's architecture yet: say how to get one that does."""
+    st = (managed_status() or {}) if launcher == "managed" else {}
+    have = f"vLLM {st['version']}" if st.get("version") else "This vLLM"
+    msg = f"{have} is older than this model: it doesn't know the model's architecture yet. "
+    if launcher == "managed" and st.get("channel") != "nightly" and st.get("target") in NIGHTLY_TARGETS:
+        return msg + ("Set up vLLM's nightly build, which has the newest models: Settings > Serving > Set up vLLM "
+                      "with 'nightly build' ticked, or  talos-cli vllm setup --nightly")
+    if launcher == "managed" and st.get("channel") == "nightly":
+        return msg + ("This is already the nightly build: set up vLLM again for today's build, check the model's "
+                      "page for the vLLM it needs, or use llama.cpp with a GGUF of the model.")
+    if launcher == "docker":
+        return msg + "Pull a newer image (docker pull, or set a nightly image in Settings), or use llama.cpp with a GGUF."
+    return msg + "Update vLLM (the model's page says which version it needs), or use llama.cpp with a GGUF of the model."
 
 
 def missing_lib_message(lib: str, place: Place | None = None, what: str = "vLLM") -> str:
@@ -621,6 +751,42 @@ def _cpu_env(place: Place, target: str) -> dict[str, str] | None:
     return env
 
 
+AMDSMI_LINK = "talos-amdsmi.so"
+
+
+def _rocm_env(place: Place) -> dict[str, str] | None:
+    """ROCm: make PyTorch count GPUs with the AMD SMI library its own wheels ship.
+
+    PyTorch redirects every load of libamd_smi.so to a system copy first ($ROCM_PATH, /opt/rocm on the linker
+    path). A system copy of another version answers "no GPUs": torch.cuda.device_count() is then 0 and vLLM
+    stops with "Failed to infer device type". amdsmi loads the file AMDSMI_LIB_OVERRIDE names instead, and a
+    name that isn't libamd_smi.so* passes PyTorch's redirect, so a link with another name to the bundled copy
+    is what it gets."""
+    if place.wsl:
+        return None
+    venv = Path(place.join("venv"))
+    libs = sorted(venv.glob("lib/python*/site-packages/_rocm_sdk_core/lib/libamd_smi.so.*"), key=lambda p: len(p.name))
+    if not libs:
+        return None
+    link = venv / AMDSMI_LINK
+    try:
+        if not (link.is_symlink() and os.readlink(link) == str(libs[0])):
+            link.unlink(missing_ok=True)
+            link.symlink_to(libs[0])
+    except OSError:
+        return None
+    return {"AMDSMI_LIB_OVERRIDE": str(link)}
+
+
+def target_env(place: Place, target: str) -> dict[str, str] | None:
+    """Environment the vLLM of this build needs, for setup's checks and for serving."""
+    if target == "cpu":
+        return _cpu_env(place, target)
+    if target == "rocm":
+        return _rocm_env(place)
+    return None
+
+
 def remove_managed() -> None:
     place = Place()
     if SETUP["active"]:
@@ -636,13 +802,74 @@ def remove_managed() -> None:
 
 # --------------------------------------------------------------------------- planning
 
-def _repo_config(repo: str) -> dict[str, Any]:
+def _repo_config_file(repo: str) -> dict[str, Any]:
     try:
         with net.open_url(hub.resolve_url(repo, "config.json"), timeout=30) as r:
             cfg = json.loads(r.read().decode("utf-8"))
-        return cfg.get("text_config", cfg) if isinstance(cfg.get("text_config"), dict) else cfg
+        return cfg if isinstance(cfg, dict) else {}
     except Exception:
         return {}
+
+
+def _text_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    return cfg.get("text_config", cfg) if isinstance(cfg.get("text_config"), dict) else cfg
+
+
+def _repo_config(repo: str) -> dict[str, Any]:
+    return _text_config(_repo_config_file(repo))
+
+
+def remote_code(repo: str, whole: dict[str, Any] | None = None) -> str:
+    """What in this repo is Python code vLLM would have to run to load it ("tokenizer", "model", "tokenizer and
+    model"), or "". Transformers runs such code only with --trust-remote-code, which is the user's call."""
+    parts = []
+    try:
+        with net.open_url(hub.resolve_url(repo, "tokenizer_config.json"), timeout=30) as r:
+            tok = json.loads(r.read().decode("utf-8"))
+        if isinstance(tok, dict) and (tok.get("auto_map") or {}).get("AutoTokenizer"):
+            parts.append("tokenizer")
+    except Exception:
+        pass
+    cfg = whole if whole is not None else _repo_config_file(repo)
+    auto = cfg.get("auto_map") if isinstance(cfg.get("auto_map"), dict) else {}
+    if any(k.startswith("AutoModel") or k == "AutoConfig" for k in auto):
+        parts.append("model")
+    return " and ".join(parts)
+
+
+def remote_code_message(repo: str, what: str = "") -> str:
+    owner = repo.split("/")[0] if is_repo_id(repo) else "its author"
+    return (f"{repo.rsplit('/', 1)[-1]} runs Python code that ships in its repo ({what or 'its tokenizer or model'}), "
+            f"and vLLM only runs that when you allow it. If you trust {owner}, turn on 'Trust remote code' in "
+            f"Settings > Serving and load it again.")
+
+
+# Models whose answers come with their thinking and tool calls in a format of their own: the vLLM parsers that
+# split them out (by config.json model_type), so "content" is the answer alone. From each model's vLLM recipe.
+PARSERS = {"qwen4_moe": ("qwen4", "qwen4"), "qwen4_moe_text": ("qwen4", "qwen4")}
+
+
+def _keeps_state(cfg: dict[str, Any]) -> bool:
+    kinds = cfg.get("layer_types") or cfg.get("layers_block_type") or []
+    return isinstance(kinds, list) and any(re.search(r"linear_attention|mamba", str(k)) for k in kinds)
+
+
+def ngram_table_bytes(cfg: dict[str, Any], whole: dict[str, Any] | None = None) -> int:
+    """Size of the n-gram embedding table of a model that has one (Qwen4: 20B of its parameters), else 0.
+
+    vLLM doesn't treat it like the other weights: it is a lookup table that can sit in system RAM (pinned, vLLM's
+    default) or on the GPU, so the plan has to place it. cfg is the text config, whole the full config.json."""
+    try:
+        vocab = int(cfg.get("ngram_vocab_size_base") or 0)
+        heads = int(cfg.get("heads_per_ngram") or 0) * max(0, int(cfg.get("ngram_size") or 0) - 1)
+        dim = int(cfg.get("ple_embed_dim") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if not (vocab and heads and dim and cfg.get("ple_layer_ids")):
+        return 0
+    quant = (whole or cfg).get("quantization_config") or {}
+    fp8 = "fp8" in str(quant.get("quant_method") if isinstance(quant, dict) else quant).lower()
+    return vocab * heads * (dim // heads) * (1 if fp8 else 2)   # one row per n-gram hash, FP8 or BF16
 
 
 def trained_context(cfg: dict[str, Any]) -> int:
@@ -670,7 +897,9 @@ def plan(repo: str, ctx: int, users: int) -> dict[str, Any]:
     weights = sum(f["size"] for f in files if f["path"].endswith(".safetensors"))
     if not weights:
         weights = sum(f["size"] for f in files if f["path"].endswith((".bin", ".pt")))
-    cfg = _repo_config(repo)
+    whole = _repo_config_file(repo)
+    cfg = _text_config(whole)
+    table = ngram_table_bytes(cfg, whole)
     layers = int(cfg.get("num_hidden_layers") or 0)
     heads = int(cfg.get("num_attention_heads") or 1)
     kv_heads = int(cfg.get("num_key_value_heads") or heads)
@@ -682,6 +911,9 @@ def plan(repo: str, ctx: int, users: int) -> dict[str, Any]:
         per_tok = layers * kv_heads * head_dim * 2 * kv_bpe
     experts = int(cfg.get("n_routed_experts") or cfg.get("num_experts") or cfg.get("num_local_experts") or 0)
     notes = []
+    code = remote_code(repo, whole)
+    if code and not config.get("vllm_trust_remote_code"):
+        notes.append(remote_code_message(repo, code))
     trained = trained_context(cfg)
     if trained and ctx > trained:
         notes.append(f"context set to {trained:,} tokens, the most this model supports ({ctx:,} asked)")
@@ -712,11 +944,41 @@ def plan(repo: str, ctx: int, users: int) -> dict[str, Any]:
         max_seqs = int(kv_gb * GB // kv_need_one) if kv_need_one else users
         return {"repo": repo, "weights": weights, "kv_per_token": per_tok, "experts": experts, "tp": 1, "vram": 0,
                 "cpu_offload_gb": 0, "max_full_seqs": max_seqs, "ctx": ctx, "users": users, "ok": fits,
-                "problems": notes + problems, "gpu_vendor": "cpu", "cpu": True, "trained_ctx": trained}
-    offload = max(0, weights + kv_need_one - usable_vram)
+                "problems": notes + problems, "gpu_vendor": "cpu", "cpu": True, "trained_ctx": trained,
+                "remote_code": code, "why": problems[0] if problems else ""}
+    # A model with an n-gram table: vLLM pins it in system RAM unless told to keep it on the GPU. On a GPU that
+    # shares the machine's memory (a big carve-out, little RAM left) the GPU is the place for it when it fits.
+    table_on = ""
+    on_gpu = weights
+    if table and n_gpu:
+        ram_ok = table + 4 * GB <= hw.ram_total * 0.6
+        gpu_ok = weights + kv_need_one <= usable_vram
+        unified = any(g.integrated for g in usable[:tp])
+        table_on = ("gpu" if gpu_ok else "ram" if ram_ok else "") if unified else \
+                   ("ram" if ram_ok else "gpu" if gpu_ok else "")
+        if table_on == "ram":
+            on_gpu = weights - table
+            notes.append(f"the {table / GB:.0f} GB n-gram table stays in RAM (pinned), the other "
+                         f"{on_gpu / GB:.0f} GB of weights go on the GPU")
+        elif table_on == "gpu":
+            notes.append(f"the {table / GB:.0f} GB n-gram table goes on the GPU with the rest of the weights "
+                         f"(vLLM would pin it in RAM, and this machine has {hw.ram_total / GB:.0f} GB)")
+        else:
+            smaller = ("" if "fp8" in str(whole.get("quantization_config") or "").lower() else
+                       " An FP8 build of this model is about half the size (look for the repo ending in -FP8).")
+            problems.append(f"this model has a {table / GB:.0f} GB n-gram table that vLLM keeps whole in RAM or on "
+                            f"the GPU: RAM is {hw.ram_total / GB:.0f} GB, and the GPU has "
+                            f"{max(0, usable_vram) / GB:.0f} GB for {weights / GB:.0f} GB of weights with it."
+                            f"{smaller} llama.cpp runs a GGUF of it in less.")
+    offload = max(0, on_gpu + kv_need_one - usable_vram)
     offload_gb = math.ceil(offload / GB) if offload > 0 else 0
-    kv_budget = max(0, usable_vram - (weights - offload_gb * GB))
+    kv_budget = max(0, usable_vram - (on_gpu - offload_gb * GB))
     max_seqs = int(kv_budget // kv_need_one) if kv_need_one else 0
+    if table and n_gpu and not table_on:
+        return {"repo": repo, "weights": weights, "kv_per_token": per_tok, "experts": experts, "tp": tp, "vram": vram,
+                "cpu_offload_gb": 0, "max_full_seqs": 0, "ctx": ctx, "users": users, "ok": False,
+                "problems": notes + problems, "gpu_vendor": usable[0].vendor, "trained_ctx": trained,
+                "table": table, "table_on": "", "remote_code": code, "why": problems[0]}
     if not n_gpu:
         problems.append("no GPU that vLLM supports on this OS (vLLM needs NVIDIA CUDA, AMD ROCm on Linux, or Intel XPU on Linux)")
     if offload_gb and offload_gb > hw.ram_total * 0.7 / GB:
@@ -733,14 +995,22 @@ def plan(repo: str, ctx: int, users: int) -> dict[str, Any]:
         "vram": vram, "cpu_offload_gb": offload_gb, "max_full_seqs": max_seqs, "ctx": ctx, "users": users,
         "ok": bool(n_gpu) and (not offload_gb or offload_gb <= hw.ram_total * 0.7 / GB),
         "problems": notes + problems, "gpu_vendor": usable[0].vendor if usable else None, "trained_ctx": trained,
+        "table": table, "table_on": table_on, "remote_code": code,
+        "why": problems[0] if problems else "",   # what stops it when ok is False (the notes come before it)
+        # Layers with a state per request (Mamba, linear attention) need a cache block each for every request
+        # vLLM may run at once, and it refuses to start when its default (1024) is more than there are blocks
+        "max_seqs": min(256, max(64, users * 8)) if _keeps_state(cfg) else 0,
+        "parsers": list(PARSERS.get(str(whole.get("model_type") or cfg.get("model_type") or ""), ())),
     }
 
 
 def serve_args(p: dict[str, Any], host: str, port: int, model: str) -> list[str]:
     args = ["--host", host, "--port", str(port), "--max-model-len", str(p["ctx"]),
             "--enable-prefix-caching", "--served-model-name", model]
-    seqs = int(config.get("vllm_max_seqs") or 0)
-    if seqs > 0:   # 0: vLLM sizes the batch from the memory it has (it batches every request it can fit)
+    # 0: vLLM sizes the batch from the memory it has (it batches every request it can fit). The plan sets a limit
+    # for models that keep state per request (see plan): vLLM's default of 1024 doesn't fit next to big weights
+    seqs = int(config.get("vllm_max_seqs") or p.get("max_seqs") or 0)
+    if seqs > 0:
         args += ["--max-num-seqs", str(seqs)]
     if not p.get("cpu"):
         args += ["--gpu-memory-utilization", str(config.get("vllm_gpu_util") or 0.9)]
@@ -755,6 +1025,14 @@ def serve_args(p: dict[str, Any], host: str, port: int, model: str) -> list[str]
     if config.get("vllm_trust_remote_code"):
         args += ["--trust-remote-code"]
     extra = str(config.get("vllm_extra_args") or "").strip()
+    if len(p.get("parsers") or ()) == 2:
+        reasoning, tools = p["parsers"]
+        if reasoning and "--reasoning-parser" not in extra:
+            args += ["--reasoning-parser", reasoning]
+        if tools and "--tool-call-parser" not in extra:
+            args += ["--enable-auto-tool-choice", "--tool-call-parser", tools]
+    if p.get("table_on") == "gpu" and "--engram-config" not in extra:
+        args += ["--engram-config", '{"cpu_offload":false}']   # the n-gram table on the GPU, not pinned in RAM
     if extra:
         args += shlex.split(extra)
     return args
@@ -805,7 +1083,7 @@ def run_env(launcher: str, base: dict[str, str], p: dict[str, Any]) -> dict[str,
     if launcher == "managed":
         place = Place()
         st = managed_status(place) or {}
-        extra = _cpu_env(place, st.get("target", "")) or {}
+        extra = target_env(place, st.get("target", "")) or {}
         env.update(extra)
         if place.wsl:
             names = [k for k in ("HF_TOKEN", "VLLM_API_KEY", *extra) if env.get(k)]

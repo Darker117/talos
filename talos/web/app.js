@@ -1318,14 +1318,14 @@ async function ovGpu() {
     const v = await api("/api/vllm");
     const yes = (x) => `<span class="oktxt">✓ ${x}</span>`, no = (x) => `<span class="muted">✗ ${x}</span>`;
     let t = `<div class="kv" style="grid-template-columns:90px 1fr">`;
-    t += `<span class="k">Talos's</span><span>${v.managed ? yes(`vLLM ${esc(v.managed.version || "")} · ${esc(v.targets?.[v.managed.target] || v.managed.target || "")} · ${esc(v.managed.where || "")}`) : no(v.target ? "not set up yet · <b>Set up vLLM</b> below installs it" : "no GPU here that vLLM supports")}</span>`;
+    t += `<span class="k">Talos's</span><span>${v.managed ? yes(`vLLM ${esc(v.managed.version || "")}${v.managed.channel === "nightly" ? " (nightly)" : ""} · ${esc(v.targets?.[v.managed.target] || v.managed.target || "")} · ${esc(v.managed.where || "")}`) : no(v.target ? "not set up yet · <b>Set up vLLM</b> below installs it" : "no GPU here that vLLM supports")}</span>`;
     t += `<span class="k">native</span><span>${v.native ? yes("vllm " + esc(v.native.version)) : no("not on PATH")}</span>`;
     if (v.platform === "win32") t += `<span class="k">WSL2</span><span>${v.wsl ? (v.wsl.vllm ? yes(`vLLM ${esc(v.wsl.vllm)} in ${esc(v.wsl.distro)}`) : no(`${esc(v.wsl.distro)} found · no vLLM of your own in it (Set up vLLM installs Talos's)`)) : no("no WSL distro · run <code>wsl --install</code>")}</span>`;
     t += `<span class="k">Docker</span><span>${v.docker?.running ? yes("running" + (v.docker.nvidia_runtime ? " · NVIDIA runtime" : "")) : no(v.docker ? "installed but not running" : "not installed")}</span>`;
     t += `<span class="k">external</span><span>${v.external ? yes(esc(v.external)) : no("none (Settings > Serving)")}</span></div>`;
     t += `<div style="margin-top:6px">${v.launcher ? `ready via <span class="gold">${esc(v.launcher)}</span>` : `<span class="warntxt">no vLLM launcher available</span>`} · ${v.supported_gpu ? '<span class="oktxt">this machine has a vLLM-capable GPU</span>' : '<span class="muted">no vLLM-capable GPU here; llama.cpp is the right engine for this machine</span>'}</div>`;
     const tsel = Object.entries(v.targets || {}).map(([k, l]) => `<option value="${esc(k)}" ${k === (v.managed?.target || v.target || "cpu") ? "selected" : ""}>${esc(l)}</option>`).join("");
-    t += `<div class="toolbar" style="margin-top:8px"><select class="in" id="vtarget" style="max-width:100%;min-width:0;flex:0 1 260px">${tsel}</select><button class="btn" id="vsetup">${v.managed ? "Reinstall vLLM" : "Set up vLLM"}</button>${v.managed ? `<button class="btn sec2" id="vremove">Remove</button>` : ""}<span class="dimtxt">${v.place ? "installs into " + esc(v.place) : v.platform === "win32" ? "needs WSL2 (wsl --install -d Ubuntu-24.04)" : ""}</span></div><div id="vsetupout"></div>`;
+    t += `<div class="toolbar" style="margin-top:8px"><select class="in" id="vtarget" style="max-width:100%;min-width:0;flex:0 1 260px">${tsel}</select><label class="dimtxt" title="The newest build of vLLM's main branch (NVIDIA CUDA 13 and AMD ROCm). Models that came out after the last vLLM release need it." style="white-space:nowrap"><input type="checkbox" id="vnightly" ${v.channel === "nightly" ? "checked" : ""}> nightly build</label><button class="btn" id="vsetup">${v.managed ? "Reinstall vLLM" : "Set up vLLM"}</button>${v.managed ? `<button class="btn sec2" id="vremove">Remove</button>` : ""}<span class="dimtxt">${v.place ? "installs into " + esc(v.place) : v.platform === "win32" ? "needs WSL2 (wsl --install -d Ubuntu-24.04)" : ""}</span></div><div id="vsetupout"></div>`;
     t += `<div class="toolbar" style="margin-top:8px"><input class="in" id="vrepo" placeholder="owner/model to serve, e.g. Qwen/Qwen4-35B-A3B-FP8" style="flex:1"><button class="btn sec2" id="vchk">Check fit</button><button class="btn" id="vgo" ${v.launcher ? "" : "disabled"}>Serve</button></div><div id="vout"></div>`;
     $("#vl").outerHTML = `<div>${t}</div>`;
     $("#vchk").onclick = async () => {
@@ -1359,7 +1359,7 @@ async function ovGpu() {
     };
     $("#vsetup").onclick = async () => {
       $("#vsetup").disabled = true;
-      try { showSetup(await api("/api/vllm/setup", { method: "POST", body: { target: $("#vtarget").value } })); pollSetup(); }
+      try { showSetup(await api("/api/vllm/setup", { method: "POST", body: { target: $("#vtarget").value, channel: $("#vnightly").checked ? "nightly" : "release" } })); pollSetup(); }
       catch (e) { $("#vsetupout").innerHTML = `<div class="errtxt">${esc(e.message)}</div>`; $("#vsetup").disabled = false; }
     };
     if ($("#vremove")) $("#vremove").onclick = async () => {

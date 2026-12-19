@@ -443,7 +443,9 @@ def plan(mi: ModelInfo, hw: Hardware, opts: PlanOptions, model_id: str = "") -> 
         elif opts.mlock == "off":
             mlock = False
         else:
-            mlock = (not streaming) and sys.platform.startswith("linux") and cpu_bytes < 0.8 * ram_budget
+            # Linux: pin the layers that run from RAM. With the whole model on the GPU only the token embeddings
+            # stay there, and asking then would make llama.cpp read and lock a second copy of the weights in RAM
+            mlock = (not streaming) and sys.platform.startswith("linux") and embed < cpu_bytes < 0.8 * ram_budget
         threads = opts.threads or max(1, hw.cores)
 
         overrides: list[str] = []

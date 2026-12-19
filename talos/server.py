@@ -198,8 +198,11 @@ def api_vllm_setup(h, q, body):
     target = body.get("target") or None
     if target and target not in vllm_engine.TARGETS:
         raise HTTPError(400, "unknown vLLM build")
+    channel = body.get("channel") or None
+    if channel and channel not in ("release", "nightly"):
+        raise HTTPError(400, "unknown vLLM channel")
     _vllm_cache["data"] = None
-    return vllm_engine.start_setup(target)
+    return vllm_engine.start_setup(target, channel)
 
 
 # ----------------------------------------------------------------- monitor: users and resources

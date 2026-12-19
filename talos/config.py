@@ -54,6 +54,7 @@ DEFAULTS: dict[str, Any] = {
     "engine": "llamacpp",        # llamacpp (tiered, any hardware) | vllm (multi-user, GPU servers)
     "users": 1,                  # concurrent requests to serve (llama.cpp slots / vLLM max-num-seqs)
     "vllm_launcher": "auto",     # auto | managed | native | wsl | docker | external
+    "vllm_channel": "release",   # release | nightly: which vLLM "Set up vLLM" installs (nightly: CUDA 13 and ROCm)
     "vllm_url": "",              # external vLLM server, e.g. http://gpu-box:8000
     "vllm_wsl_distro": "",       # empty = default WSL distro
     "vllm_image": "",            # empty = vendor default (vllm/vllm-openai, rocm/vllm)

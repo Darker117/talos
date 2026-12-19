@@ -225,7 +225,7 @@ def users_cli(con, cl: Client, action: str | None, rest: list[str]) -> None:
 
 # --------------------------------------------------------------------------- vLLM
 
-def vllm_cli(con, cl: Client, action: str | None, target: str | None) -> None:
+def vllm_cli(con, cl: Client, action: str | None, target: str | None, channel: str | None = None) -> None:
     from rich.live import Live
     from rich.markup import escape
     from rich.text import Text
@@ -234,7 +234,8 @@ def vllm_cli(con, cl: Client, action: str | None, target: str | None) -> None:
         m = d.get("managed")
         con.print(f"[{TITLE}]vLLM[/] [{DIM}]multi-user serving with continuous batching[/]")
         if m:
-            con.print(f"  [{OK}]✓[/] Talos's own vLLM {escape(m.get('version', ''))} · {escape(m.get('target', ''))} · "
+            con.print(f"  [{OK}]✓[/] Talos's own vLLM {escape(m.get('version', ''))}"
+                      f"{' (nightly)' if m.get('channel') == 'nightly' else ''} · {escape(m.get('target', ''))} · "
                       f"{escape(m.get('gpu') or 'CPU')} · {escape(m.get('where', ''))}")
         for k, label in (("native", "vllm on PATH"), ("wsl", "WSL"), ("docker", "Docker")):
             v = d.get(k)
@@ -250,9 +251,9 @@ def vllm_cli(con, cl: Client, action: str | None, target: str | None) -> None:
         con.print(f"[{OK}]✓[/] removed Talos's own vLLM")
         return
     if action != "setup":
-        con.print(f"[{ERR}]talos-cli vllm [status | setup [--target cuda13|cuda12|rocm|xpu|cpu] | remove][/]")
+        con.print(f"[{ERR}]talos-cli vllm [status | setup [--target cuda13|cuda12|rocm|xpu|cpu] [--nightly] | remove][/]")
         return
-    st = cl.call("POST", "/api/vllm/setup", {"target": target} if target else {})
+    st = cl.call("POST", "/api/vllm/setup", {k: v for k, v in (("target", target), ("channel", channel)) if v})
     marks = {"done": ("✓", OK), "active": ("●", ACCENT), "error": ("✗", ERR), "skipped": ("–", MUTED), "pending": ("·", MUTED)}
 
     def view(s: dict[str, Any]):

@@ -51,6 +51,18 @@ class LogPrivacy:
         return line
 
 
+def _open_backend_log():
+    """The engine's log on disk (llama.cpp or vLLM), appended to; one previous log is kept, ~20 MB each."""
+    log_path = paths.logs_dir() / "backend.log"
+    try:
+        if log_path.stat().st_size > 20 * 1024 ** 2:
+            log_path.replace(log_path.with_suffix(".log.1"))
+    except OSError:
+        pass
+    # line-buffered: the log must survive Talos being killed mid-run
+    return open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+
+
 OOM = re.compile(r"out of memory|failed to allocate|ErrorOutOfDeviceMemory|cudaMalloc failed|"
                  r"unable to allocate|bad_alloc|not enough memory|failed to load model|vk::.*OutOfDeviceMemory",
                  re.I)
@@ -651,7 +663,8 @@ class Engine:
         except Exception as e:  # never leave the window on "loading"
             self._fail(gen, f"vLLM couldn't start: {type(e).__name__}: {e}")
 
-    def _vllm_run(self, gen: int, model: str, ctx: int, users: int, launcher: str, retried: bool = False) -> None:
+    def _vllm_run(self, gen: int, model: str, ctx: int, users: int, launcher: str, retried: bool = False,
+                  seqs: int = 0) -> None:
         if launcher == "external":
             url = (config.get("vllm_url") or "").rstrip("/")
             parsed = re.match(r"^https?://([^/:]+)(?::(\d+))?", url)
@@ -681,6 +694,8 @@ class Engine:
             st = vllm_engine.managed_status() or {}
             if st.get("target") == "cpu":
                 vp["cpu"] = True
+        if seqs:
+            vp["max_seqs"] = seqs      # a repair: the most requests the cache holds, as vLLM worked it out
         self.vplan = vp
         self.commit_warn = ""
         if sys.platform == "win32" and (launcher == "wsl" or (launcher == "managed" and vllm_engine.Place().wsl)):
@@ -690,7 +705,12 @@ class Engine:
         for p in vp.get("problems", []):
             self.event("plan", p)
         if not vp.get("ok", True):
-            return self._fail(gen, vp["problems"][0] if vp.get("problems") else "this model does not fit for vLLM")
+            return self._fail(gen, vp.get("why") or (vp["problems"][0] if vp.get("problems") else
+                                                     "this model does not fit for vLLM"))
+        if vp.get("remote_code") and not config.get("vllm_trust_remote_code") and \
+                "--trust-remote-code" not in str(config.get("vllm_extra_args") or ""):
+            # vLLM would get as far as the tokenizer and stop with an error that doesn't name the cause
+            return self._fail(gen, vllm_engine.remote_code_message(model, vp["remote_code"]))
         port = _free_port()
         key = secrets.token_urlsafe(24)   # only Talos can reach the vLLM it started (it may listen beyond loopback)
         env = dict(os.environ, VLLM_API_KEY=key)
@@ -705,10 +725,17 @@ class Engine:
             self.args, self.port, self.upstream, self.backend_key = cmd, port, ("127.0.0.1", port), key
             self.phase = "starting vLLM (the first start downloads the weights)"
         try:
+            log_file = _open_backend_log()   # vLLM's output too: a failed start can be read after Talos closes
+            log_file.write(f"$ {subprocess.list2cmdline(cmd)}\n")
+        except OSError:
+            log_file = None
+        try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                     creationflags=hardware.NO_WINDOW, text=True, encoding="utf-8", errors="replace",
                                     bufsize=1, env=env)
         except OSError as e:
+            if log_file:
+                log_file.close()
             return self._fail(gen, f"{OS_NAME} could not start vLLM ({cmd[0]}): {e.strerror or e}")
         _JOB.add(proc)
         with self.lock:
@@ -721,9 +748,16 @@ class Engine:
                 if line is None:
                     continue
                 self.logs.append(line)
+                if log_file:
+                    try:
+                        log_file.write(line + "\n")
+                    except (OSError, ValueError):
+                        pass
                 ph = vllm_engine.phase_of(line)
                 if ph and gen == self._gen and self.state == "loading":
                     self.phase = ph
+            if log_file:
+                log_file.close()
 
         threading.Thread(target=reader, daemon=True).start()
         while gen == self._gen:
@@ -735,7 +769,14 @@ class Engine:
                              f"vLLM again with that")
                     self.event("repair", fixed)
                     self.fixes.append(fixed)
-                    return self._vllm_run(gen, model, int(m.group(1)), users, launcher, retried=True)
+                    return self._vllm_run(gen, model, int(m.group(1)), users, launcher, retried=True, seqs=seqs)
+                m = re.search(r"lower max_num_seqs to at most (\d+)", "\n".join(list(self.logs)[-80:]))
+                if m and not seqs and int(m.group(1)) > 0:
+                    fixed = (f"the memory left after the weights holds {int(m.group(1)):,} requests at once, fewer "
+                             f"than vLLM's default, so Talos started vLLM again with that limit")
+                    self.event("repair", fixed)
+                    self.fixes.append(fixed)
+                    return self._vllm_run(gen, model, vp["ctx"], users, launcher, retried=retried, seqs=int(m.group(1)))
                 return self._fail(gen, self._vllm_failure(proc.returncode))
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
@@ -748,7 +789,7 @@ class Engine:
             return
         with self.lock:
             self.state, self.phase, self.loaded_at = "ready", "ready", time.time()
-        seqs = int(config.get("vllm_max_seqs") or 0)
+        seqs = int(config.get("vllm_max_seqs") or vp.get("max_seqs") or 0)
         self.event("ready", f"vLLM serving {model} · {vp['ctx']:,}-token context · "
                             + (f"up to {seqs} requests at once" if seqs else "batches every request that fits"))
 
@@ -773,10 +814,14 @@ class Engine:
             why = "The model fits, but not with this context length: lower it (Settings > Context) and try again."
         elif re.search(r"(?i)401|403|gated repo|access to model .* is restricted", text):
             why = "Hugging Face refused the download: this model is gated. Accept its license on huggingface.co and add your HF token in Settings."
+        elif re.search(r"(?i)does not recognize this architecture|Transformers is out of date|"
+                       r"cannot find model module|model architectures? .* (is|are) not supported", text):
+            # the model came out after this vLLM (its Transformers doesn't know the architecture yet)
+            why = vllm_engine.too_old_message(self.launcher)
         elif re.search(r"(?i)not supported|unsupported .*architecture|is not a supported", text):
             why = "This vLLM can't run this model's architecture; update vLLM (Set up vLLM again) or use llama.cpp."
-        elif re.search(r"(?i)trust_remote_code|trust-remote-code", text):
-            why = "The model ships its own code: turn on 'Trust remote code' in Settings if you trust this repo."
+        elif re.search(r"(?i)trust_remote_code|trust-remote-code|Couldn't instantiate the backend tokenizer", text):
+            why = vllm_engine.remote_code_message(str((self.model or {}).get("repo") or self.served_name or "this model"))
         elif re.search(r"(?i)address already in use", text):
             why = "The port was taken; try again."
         last = "\n".join(tail[-8:])
@@ -1039,14 +1084,7 @@ class Engine:
 
     def _launch(self, gen: int, exe: str, args: list[str], plan: planner.Plan | None = None) -> tuple[bool, bool]:
         self.logs.append(f"$ {Path(exe).name} {subprocess.list2cmdline(args)}")
-        log_path = paths.logs_dir() / "backend.log"
-        try:
-            if log_path.stat().st_size > 20 * 1024 ** 2:  # keep one previous log, ~20 MB each
-                log_path.replace(log_path.with_suffix(".log.1"))
-        except OSError:
-            pass
-        # line-buffered: the log must survive Talos being killed mid-run
-        log_file = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        log_file = _open_backend_log()
         self.backend_key = secrets.token_urlsafe(24)
         env = dict(os.environ, LLAMA_API_KEY=self.backend_key)  # env, so it never shows in args/UI
         try:

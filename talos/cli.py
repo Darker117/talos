@@ -1172,6 +1172,9 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("vllm", help="vLLM for serving many people: status, setup, remove")
     s.add_argument("action", nargs="?", choices=["status", "setup", "remove"])
     s.add_argument("--target", choices=["cuda13", "cuda12", "rocm", "xpu", "cpu"])
+    s.add_argument("--nightly", action="store_true", default=None,
+                   help="set up the newest nightly build (CUDA 13, ROCm): for models newer than the last vLLM release")
+    s.add_argument("--release", dest="nightly", action="store_false", help="set up the newest release (the default)")
     s = sub.add_parser("waybar", help="a line of JSON for a Waybar custom module (never starts Talos)")
     s.add_argument("--follow", action="store_true", help="keep printing a line every 2 seconds")
     sub.add_parser("hyprland", help="write Hyprland window rules, keybinds and a Waybar module")
@@ -1262,7 +1265,8 @@ def main(argv: list[str] | None = None) -> None:
         return users_cli(con, cl, a.action, a.name)
     if a.cmd == "vllm":
         from .clitools import vllm_cli
-        return vllm_cli(con, cl, a.action, a.target)
+        return vllm_cli(con, cl, a.action, a.target,
+                        None if a.nightly is None else "nightly" if a.nightly else "release")
     if a.cmd == "list":
         chat.command("/models")
     elif a.cmd == "search":

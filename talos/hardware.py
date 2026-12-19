@@ -578,16 +578,27 @@ def _merge_backend(gpus: list[GPU], devs: list[dict]) -> list[GPU]:
     """Attach llama.cpp device names (and their free memory) to probed GPUs."""
     out: list[GPU] = []
     used: set[int] = set()
+
+    def norm(s: str) -> str:
+        return re.sub(r"\(tm\)|\(r\)|graphics|\b(amd|nvidia|intel)\b|[^a-z0-9]", "", s.lower())
+
     for d in devs:
         match = None
+        b = norm(re.sub(r"\([^)]*\)\s*$", "", d["desc"]))   # without the driver's note: "(RADV STRIX_HALO)"
         for i, g in enumerate(gpus):
             if i in used:
                 continue
-            a = re.sub(r"\(TM\)|\(R\)|graphics|[^a-z0-9]", "", g.name.lower())
-            b = re.sub(r"\(TM\)|\(R\)|graphics|[^a-z0-9]", "", d["desc"].lower())
-            if a and b and (a in b or b in a):
+            # one PCI id can cover several models: "Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics"
+            names = [n for n in (norm(part) for part in [g.name, *g.name.split("/")]) if n]
+            if b and any(a in b or b in a for a in names):
                 match = i
                 break
+        if match is None:
+            # the names don't agree, but this is the only GPU of that vendor on both sides: it is the same card
+            vendor = _vendor(d["desc"])
+            mine = [i for i, g in enumerate(gpus) if i not in used and g.vendor == vendor]
+            if vendor != "unknown" and len(mine) == 1 and sum(_vendor(x["desc"]) == vendor for x in devs) == 1:
+                match = mine[0]
         total, free = d["total_mib"] * 1024 ** 2, d["free_mib"] * 1024 ** 2
         if match is not None:
             used.add(match)

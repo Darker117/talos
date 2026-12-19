@@ -27,7 +27,7 @@ On first start, Talos checks your GPUs and sets up the matching engine:
 | Intel Arc | SYCL on Windows, Vulkan on Linux | Linux (XPU) |
 | Integrated / none | Vulkan / CPU, with shared RAM as VRAM | no (a CPU build exists for trying it out) |
 
-**vLLM** is set up by Talos: Settings → Serving → **Set up vLLM** (or `talos-cli vllm setup`) installs the right build for your card into Talos's own folder (CUDA 13, CUDA 12, ROCm, Intel XPU or CPU), downloads FlashInfer's kernels on NVIDIA, and checks that PyTorch sees the GPU before calling it done. On Windows it does this inside WSL2 (`wsl --install -d Ubuntu-24.04` once). Your own vLLM (on PATH, in WSL, or Docker's `vllm/vllm-openai`) and an external vLLM server by URL work too.
+**vLLM** is set up by Talos: Settings → Serving → **Set up vLLM** (or `talos-cli vllm setup`) installs the right build for your card into Talos's own folder (CUDA 13, CUDA 12, ROCm, Intel XPU or CPU), downloads FlashInfer's kernels on NVIDIA, and checks that PyTorch sees the GPU before calling it done. A model that came out after the last vLLM release needs vLLM's nightly build: tick **nightly build** next to *Set up vLLM* (or `talos-cli vllm setup --nightly`; NVIDIA CUDA 13 and AMD ROCm), and Talos says so when a model fails for that reason. On Windows it does this inside WSL2 (`wsl --install -d Ubuntu-24.04` once). Your own vLLM (on PATH, in WSL, or Docker's `vllm/vllm-openai`) and an external vLLM server by URL work too.
 
 ## Use it
 
