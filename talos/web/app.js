@@ -501,7 +501,7 @@ async function rescan(unhide = false) {
   try {
     const r = await api("/api/models/rescan", { method: "POST", body: { unhide } });
     S.models = r.models; S.lastModelsAt = Date.now(); renderBanner();
-    const other = r.models.filter((m) => m.external && m.source !== "added");
+    const other = r.models.filter((m) => m.external && m.source !== "added" && m.engine !== "vllm");
     feed(other.length ? "ok" : "info", other.length
       ? `found ${other.length} GGUF model${other.length === 1 ? "" : "s"} from other apps (${sourceSummary(other)}). They run where they are: nothing is copied · /models`
       : "no GGUF models in LM Studio, Ollama, the Hugging Face cache, Jan, GPT4All or Downloads. Drop a .gguf on this window or type /open");
@@ -841,6 +841,7 @@ async function saveSetting(obj) {
 
 async function loadModel(id, options, extra = {}) {
   if (!id) return openOverlay("models", { tab: "installed" });
+  if (S.models.some((m) => m.id === id && m.engine === "vllm")) return serveVllm(id);
   try {
     await api("/api/load", { method: "POST", body: { model: id, engine: "llamacpp", options, ...extra } });
     feed("plan", `loading ${id}…`);
@@ -886,15 +887,16 @@ async function ovModels(o) {
   if (tab === "installed") {
     await refreshModels();
     const ms = S.models;
-    const other = ms.filter((m) => m.external && m.source !== "added");
+    const other = ms.filter((m) => m.external && m.source !== "added" && m.engine !== "vllm");
+    const isV = (m) => m.engine === "vllm";
     let h = `<div class="toolbar"><button class="btn" id="pickb">Open a .gguf…</button><input class="in" id="imp" placeholder="…or paste the path of a .gguf file or folder" style="flex:1"><button class="btn sec2" id="impb">Add</button><button class="btn sec2" id="rescanb" title="look again in LM Studio, Ollama, the Hugging Face cache, Jan, GPT4All and Downloads">Rescan</button></div>`;
     h += `<div class="dimtxt" style="margin:-4px 0 8px">Tip: drop a .gguf file anywhere on this window, or double-click one in File Explorer.</div>`;
     if (other.length) h += `<div class="note">Found ${other.length} GGUF model${other.length === 1 ? "" : "s"} from other apps (${esc(sourceSummary(other))}). Talos runs them where they are: nothing is copied or downloaded again, and Hide only takes them off this list.</div>`;
     if (S.status?.hidden_models) h += `<div class="dimtxt">${S.status.hidden_models} hidden · <span class="cmd" id="unhideb">show them again</span></div>`;
     h += ms.length ? `<div class="rows">` + ms.map((m) => `<div class="row mrow">
-      <div><div class="name" data-meta="${esc(m.quant)} · ${human(m.size)}">${esc(m.name)}${m.source !== "talos" ? `<span class="tag src">${esc(srcLabel(m))}</span>` : ""}${m.mmproj ? '<span class="tag">vision</span>' : ""}${m.drafter ? '<span class="tag">drafter</span>' : ""}</div><div class="sub" title="${esc(m.path)}">${esc(m.repo || m.path)}</div></div>
+      <div><div class="name" data-meta="${esc(m.quant)} · ${human(m.size)}">${esc(m.name)}${m.source !== "talos" ? `<span class="tag src">${esc(srcLabel(m))}</span>` : ""}${isV(m) ? '<span class="tag" title="a safetensors model: Load serves it with vLLM">vLLM</span>' : ""}${m.mmproj ? '<span class="tag">vision</span>' : ""}${m.drafter ? '<span class="tag">drafter</span>' : ""}</div><div class="sub" title="${esc(m.path)}">${esc(m.repo || m.path)}</div></div>
       <div class="lbl">${esc(m.quant)}</div><div class="dimtxt">${human(m.size)}${m.parts > 1 ? ` · ${m.parts} parts` : ""}</div>
-      <div class="acts">${m.complete ? `<button class="btn" data-load="${esc(m.id)}">Load</button><button class="btn sec2" data-plan="${esc(m.id)}" title="every load option, like LM Studio, saved for this model">⚙ Settings</button><button class="btn sec2" data-info="${esc(m.id)}">Info</button>` : `<span class="warntxt">${m.downloading ? "downloading…" : "parts missing"}</span>`}${m.external ? `<button class="btn sec2" data-hide="${esc(m.id)}" data-name="${esc(m.name)}" data-src="${esc(m.source)}">Hide</button>` : `<button class="btn danger" data-del="${esc(m.id)}">Delete</button>`}</div></div>`).join("") + `</div>`
+      <div class="acts">${isV(m) ? `<button class="btn" data-serve="${esc(m.id)}" title="serve it with vLLM">Load</button>` : m.complete ? `<button class="btn" data-load="${esc(m.id)}">Load</button><button class="btn sec2" data-plan="${esc(m.id)}" title="every load option, like LM Studio, saved for this model">⚙ Settings</button><button class="btn sec2" data-info="${esc(m.id)}">Info</button>` : `<span class="warntxt">${m.downloading ? "downloading…" : "parts missing"}</span>`}${m.external ? `<button class="btn sec2" data-hide="${esc(m.id)}" data-name="${esc(m.name)}" data-src="${esc(m.source)}">Hide</button>` : `<button class="btn danger" data-del="${esc(m.id)}">Delete</button>`}</div></div>`).join("") + `</div>`
       : `<div class="note">No models on this PC yet. Click <b>Open a .gguf…</b> if you have one, or open <span class="cmd" data-tab-go="get">Get any model</span> to download one (DeepSeek-V4.1-Flash-1214 is under <span class="cmd" data-tab-go="featured">Featured MoE</span>).</div>`;
     body().innerHTML = h;
     $("#pickb").onclick = () => pickGguf();
@@ -913,6 +915,7 @@ async function ovModels(o) {
       catch (e) { toast(e.message, true); }
     }));
     $$("[data-load]").forEach((b) => (b.onclick = () => loadModel(b.dataset.load)));
+    $$("[data-serve]").forEach((b) => (b.onclick = () => serveVllm(b.dataset.serve)));
     $$("[data-plan]").forEach((b) => (b.onclick = () => openOverlay("engine", { planFor: b.dataset.plan })));
     $$("[data-del]").forEach((b) => (b.onclick = async () => {
       if (!confirm(`Delete ${b.dataset.del} from disk? This cannot be undone.`)) return;

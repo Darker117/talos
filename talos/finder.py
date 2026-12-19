@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import string
 import sys
 import threading
@@ -22,6 +23,7 @@ TTL = 30.0          # seconds a scan stays fresh
 MIN_SIZE = 20 << 20  # smaller .gguf files are vocab/test files, not models
 _lock = threading.Lock()
 _cache: dict[str, Any] = {"t": 0.0, "items": []}
+_vcache: dict[str, Any] = {"t": 0.0, "items": []}
 _ollama_quant: dict[tuple[str, int, float], str] = {}
 
 
@@ -236,6 +238,94 @@ def scan(force: bool = False) -> list[dict[str, Any]]:
 def forget() -> None:
     with _lock:
         _cache["t"] = 0.0
+        _vcache["t"] = 0.0
+
+
+# --------------------------------------------------------------------------- vLLM models (safetensors)
+
+_SHARD_RE = re.compile(r"^(?P<base>.+)-\d{5}-of-(?P<n>\d{5})\.safetensors$")
+_VQUANT_RE = re.compile(r"(?i)(?:^|[-_.])(nvfp4|fp8|fp4|awq|gptq|int4|int8|w4a16|w8a8|w8a16|4bit|8bit|bnb)(?=$|[-_.])")
+_DTYPES = {"bfloat16": "BF16", "float16": "FP16", "float32": "FP32"}
+
+
+def _snapshot(repo_dir: Path) -> Path | None:
+    """The revision a Hugging Face cache folder is on: what refs/main names, else the newest one."""
+    snaps = repo_dir / "snapshots"
+    try:
+        rev = (repo_dir / "refs" / "main").read_text(encoding="utf-8").strip()
+        if rev and (snaps / rev).is_dir():
+            return snaps / rev
+    except OSError:
+        pass
+    try:
+        return max((d for d in snaps.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, default=None)
+    except OSError:
+        return None
+
+
+def safetensors_weights(folder: Path) -> tuple[int, int, dict[str, Any]] | None:
+    """(bytes, files, config) of a whole transformers model in `folder`; None while any weight file
+    is missing (still downloading) or when the folder is not a model."""
+    try:
+        cfg = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        have = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".safetensors"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict) or not have:
+        return None
+    want: set[str] = set()
+    try:  # a sharded model lists every file it needs
+        idx = json.loads((folder / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        want = {v for v in idx["weight_map"].values() if isinstance(v, str)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    if not want:
+        for n in have:
+            m = _SHARD_RE.match(n)
+            if m:
+                want |= {f"{m.group('base')}-{i:05d}-of-{m.group('n')}.safetensors" for i in range(1, int(m.group("n")) + 1)}
+    try:
+        size = sum((folder / n).stat().st_size for n in (want or have))
+    except OSError:
+        return None
+    return size, len(want or have), cfg
+
+
+def safetensors_quant(repo: str, cfg: dict[str, Any]) -> str:
+    hit = _VQUANT_RE.findall(repo.rsplit("/", 1)[-1])
+    if hit:
+        return hit[-1].upper()
+    return _DTYPES.get(str(cfg.get("torch_dtype") or cfg.get("dtype") or ""), "safetensors")
+
+
+def vllm_models(force: bool = False) -> list[dict[str, Any]]:
+    """Whole safetensors models in the Hugging Face cache, which is where vLLM keeps what it serves:
+    [{path, dir, repo, size, parts, quant}]. GGUF runs on llama.cpp; these run on vLLM."""
+    with _lock:
+        if not force and time.time() - _vcache["t"] < TTL:
+            return list(_vcache["items"])
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for root in hf_cache_dirs():
+        try:
+            dirs = sorted(d for d in root.iterdir() if d.name.startswith("models--") and d.is_dir())
+        except OSError:
+            continue
+        for d in dirs:
+            bits = d.name[len("models--"):].split("--", 1)
+            if len(bits) != 2 or "/".join(bits).lower() in seen:
+                continue
+            snap = _snapshot(d)
+            w = safetensors_weights(snap) if snap else None
+            if not w:
+                continue
+            repo = "/".join(bits)
+            seen.add(repo.lower())
+            items.append({"path": str(snap), "dir": str(d), "repo": repo, "size": w[0], "parts": w[1],
+                          "quant": safetensors_quant(repo, w[2])})
+    with _lock:
+        _vcache.update(t=time.time(), items=items)
+    return list(items)
 
 
 # --------------------------------------------------------------------------- hidden list

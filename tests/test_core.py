@@ -653,6 +653,60 @@ class FinderTests(unittest.TestCase):
         finally:
             self.config.update({"find_other_apps": True})
 
+    def _safetensors(self, repo: str, files: list[str], index: list[str] | None = None, cfg: str = "{}") -> Path:
+        import json
+        d = self.home / ".cache" / "huggingface" / "hub" / ("models--" + repo.replace("/", "--"))
+        snap = d / "snapshots" / "rev1"
+        snap.mkdir(parents=True)
+        (d / "refs").mkdir()
+        (d / "refs" / "main").write_text("rev1")
+        (snap / "config.json").write_text(cfg)
+        for f in files:
+            (snap / f).write_bytes(b"x" * 10)
+        if index is not None:
+            (snap / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {f"t{i}": f for i, f in enumerate(index)}}))
+        self.finder.forget()
+        return snap
+
+    def test_vllm_models_are_listed(self):
+        shards = [f"model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)]
+        snap = self._safetensors("Qwen/Big-FP8", shards, index=shards)
+        self._safetensors("o/half", shards[:2], index=shards)                     # still downloading
+        self._safetensors("o/nohalf", shards[:2])                                 # no index, a shard short
+        self._safetensors("o/small", ["model.safetensors"], cfg='{"torch_dtype": "bfloat16"}')
+        (self.home / ".cache" / "huggingface" / "hub" / "models--o--cfgonly" / "snapshots" / "r").mkdir(parents=True)
+        ms = {m["id"]: m for m in self.models.scan() if m.get("engine") == "vllm"}
+        self.assertEqual(set(ms), {"Qwen/Big-FP8", "o/small"})
+        big = ms["Qwen/Big-FP8"]
+        self.assertEqual((big["name"], big["quant"], big["size"], big["parts"], big["path"]), ("Big-FP8", "FP8", 30, 3, str(snap)))
+        self.assertEqual((big["complete"], big["external"], big["repo"]), (True, True, "Qwen/Big-FP8"))
+        self.assertEqual(ms["o/small"]["quant"], "BF16")
+        self.assertEqual(self.models.find("Qwen/Big-FP8")["engine"], "vllm")
+        self.assertIsNone(self.models.find("b-Q8_0").get("engine"))               # the GGUF in the same cache
+        self.config.update({"find_other_apps": False})                            # that switch is about GGUFs
+        try:
+            self.assertIn("Qwen/Big-FP8", [m["id"] for m in self.models.scan()])
+        finally:
+            self.config.update({"find_other_apps": True})
+
+    def test_vllm_model_hides_and_stays(self):
+        snap = self._safetensors("Qwen/Big-FP8", ["model.safetensors"])
+        self.models.delete("Qwen/Big-FP8")
+        self.assertTrue((snap / "model.safetensors").exists())
+        self.assertIsNone(self.models.find("Qwen/Big-FP8"))
+        self.finder.unhide_all()
+        self.assertIsNotNone(self.models.find("Qwen/Big-FP8"))
+
+    def test_loading_one_starts_vllm(self):
+        from unittest import mock
+        from talos.runtime import ENGINE
+        self._safetensors("Qwen/Big-FP8", ["model.safetensors"])
+        with mock.patch.object(ENGINE, "load_vllm") as lv:
+            ENGINE.load("Qwen/Big-FP8", {"ctx": 8192, "gpu_layers": 3})
+        lv.assert_called_once_with("Qwen/Big-FP8", {"ctx": 8192})
+        from talos import apiserver
+        self.assertNotIn("Qwen/Big-FP8", [m["model_id"] for m in apiserver.available()])
+
     def test_add_external(self):
         self.assertEqual(self.models.add_external(str(self.big2))["path"], str(self.big1))  # part 2 -> part 1
         txt = self.home / "Downloads" / "notes.txt"

@@ -277,6 +277,8 @@ def api_model_info(h, q, body):
     m = models.find(q.get("id", ""))
     if not m:
         raise HTTPError(404, "model not found")
+    if m.get("engine") == "vllm":
+        raise HTTPError(400, f"{m['name']} is a safetensors model that vLLM serves: there is no GGUF header to read")
     try:
         info = gguf.read_local(m["path"]).summary()
     except (gguf.GGUFError, OSError) as e:
@@ -425,6 +427,8 @@ def api_plan(h, q, body):
         m = models.find(body["model"])
         if not m:
             raise HTTPError(404, "model not installed")
+        if m.get("engine") == "vllm":
+            raise HTTPError(400, f"{m['name']} is a safetensors model that vLLM serves: its fit is checked when it loads, and its settings are under Settings > vLLM")
         mi = gguf.read_local(m["path"])
         if not body.get("ignore_saved"):
             overrides = loadopts.merged(m["id"], overrides)
@@ -529,6 +533,8 @@ def api_load_settings(h, q, body):
     m = models.find(q.get("model", ""))
     if not m:
         raise HTTPError(404, "model not installed")
+    if m.get("engine") == "vllm":
+        raise HTTPError(400, f"{m['name']} is a safetensors model that vLLM serves: its settings are under Settings > vLLM")
     hw, _ = backend.hardware_now()
     return loadopts.describe(m, gpus=len(hw.gpus))
 
@@ -539,6 +545,8 @@ def api_load_settings_save(h, q, body):
     m = models.find(body.get("model", ""))
     if not m:
         raise HTTPError(404, "model not installed")
+    if m.get("engine") == "vllm":
+        raise HTTPError(400, f"{m['name']} is a safetensors model that vLLM serves: its settings are under Settings > vLLM")
     try:
         return {"saved": loadopts.save(m["id"], body.get("settings") or {})}
     except ValueError as e:

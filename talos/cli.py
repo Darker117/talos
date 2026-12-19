@@ -446,6 +446,8 @@ def models_list(con, ms: list) -> None:
         state = "" if m["complete"] else f" [{DIM}](downloading)[/]" if m.get("downloading") else f" [{WARN}](parts missing)[/]"
         src = m.get("source", "talos")
         tag = "" if src == "talos" else f" [{ACCENT}]{src}[/]"
+        if m.get("engine") == "vllm":
+            tag += f" [{ACCENT}]vLLM[/]"
         con.print(f"  [{TITLE}]{m['name']}[/]{tag} [{DIM}]{m['quant']} · {m['size'] / 1e9:.1f} GB[/]{state}")
     if other:
         apps = sorted({m["source"] for m in other})

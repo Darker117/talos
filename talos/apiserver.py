@@ -53,8 +53,8 @@ def available() -> list[dict[str, Any]]:
     lp = _loaded_path()
     out = []
     for m in models.scan():
-        if not m.get("complete") or m.get("drafter"):
-            continue
+        if not m.get("complete") or m.get("drafter") or m.get("engine") == "vllm":
+            continue   # a vLLM model is listed here once it is being served, under its repo id
         out.append({"id": _api_id(m), "name": m["name"], "quant": m.get("quant"), "size": m.get("size"),
                     "path": m["path"], "model_id": m["id"], "loaded": m["path"] == lp,
                     "state": ("loaded" if ENGINE.state == "ready" else ENGINE.state) if m["path"] == lp else "not-loaded"})
@@ -84,7 +84,7 @@ def resolve(name: str | None) -> dict[str, Any] | None:
     if not name:
         return None
     low = name.strip().lower()
-    cands = [m for m in models.scan() if m.get("complete") and not m.get("drafter")]
+    cands = [m for m in models.scan() if m.get("complete") and not m.get("drafter") and m.get("engine") != "vllm"]
     for m in cands:
         if low in (_api_id(m).lower(), m["name"].lower(), m["id"].lower(), m["path"].lower()):
             return m

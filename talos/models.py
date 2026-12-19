@@ -1,5 +1,6 @@
-"""Installed models: Talos's own models folder, files the user added, and GGUFs other apps keep
-(LM Studio, Ollama, Hugging Face cache, Jan, GPT4All, Downloads), which Talos uses where they are."""
+"""Installed models: Talos's own models folder, files the user added, GGUFs other apps keep
+(LM Studio, Ollama, Hugging Face cache, Jan, GPT4All, Downloads), which Talos uses where they are,
+and the safetensors models vLLM keeps in the Hugging Face cache (engine "vllm")."""
 
 from __future__ import annotations
 
@@ -148,6 +149,18 @@ def scan() -> list[dict[str, Any]]:
                                     repo=f.get("repo", ""), mmproj=f.get("mmproj")))
             except OSError:
                 continue
+    # what vLLM serves: whole safetensors models in the Hugging Face cache, listed by repo id
+    for v in finder.vllm_models():
+        k = v["path"].lower()
+        if k in seen or v["dir"].lower() in hide:
+            continue
+        seen.add(k)
+        out.append({
+            "id": v["repo"], "path": v["path"], "repo": v["repo"], "name": v["repo"].rsplit("/", 1)[-1],
+            "quant": v["quant"], "size": v["size"], "parts": v["parts"], "complete": True, "missing": [],
+            "drafter": None, "mmproj": None, "ple": None,
+            "external": True, "source": "Hugging Face cache", "engine": "vllm",
+        })
     return out
 
 
@@ -167,6 +180,10 @@ def delete(model_id: str) -> None:
     m = find(model_id)
     if not m:
         raise ValueError("model not found")
+    if m.get("engine") == "vllm":
+        # the cache folder, not the snapshot inside it: a newer revision of the repo stays hidden too
+        finder.hide(str(Path(m["path"]).parents[1]))
+        return
     if m["external"]:
         # Files outside Talos's folder belong to the user or another app: never delete them, only
         # stop listing them.

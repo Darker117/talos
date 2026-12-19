@@ -587,6 +587,9 @@ class Engine:
             raise ValueError(f"model {model_id!r} is not installed")
         if not model["complete"]:
             raise ValueError("this model is still downloading")
+        if model.get("engine") == "vllm":   # safetensors from the Hugging Face cache: vLLM serves those
+            o = overrides or {}
+            return self.load_vllm(model["repo"], {k: o[k] for k in ("ctx", "users") if o.get(k)})
         b = backend.active()
         if not b:
             raise RuntimeError("no llama.cpp backend installed; open Settings > Backend to install one")

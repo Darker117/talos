@@ -98,7 +98,7 @@ def _gguf_twin(repo: str) -> str | None:
 
 def installed_variant(repo: str, label: str) -> dict[str, Any] | None:
     for m in models.scan():
-        if m["repo"] == repo and m["complete"] and m["quant"].lower() == label.lower():
+        if m["repo"] == repo and m["complete"] and m.get("engine") != "vllm" and m["quant"].lower() == label.lower():
             return m
     return None
 
